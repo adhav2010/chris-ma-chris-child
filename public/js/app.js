@@ -2,6 +2,7 @@
 (function () {
   const TOKEN_KEY = 'chrismaverse_token';
   const SOUND_KEY = 'chrismaverse_sound';
+  const PROFILES_KEY = 'chrismaverse_saved_profiles_v1';
 
   let authToken = localStorage.getItem(TOKEN_KEY) || null;
   let socket = null;
@@ -246,16 +247,121 @@
     playSound('click');
   };
 
+  function getSavedProfiles() {
+    try {
+      const raw = localStorage.getItem(PROFILES_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveProfileLocally(state) {
+    try {
+      if (!state || !state.code || !state.me) return;
+      const list = getSavedProfiles().filter(
+        (x) => !(x.roomCode === state.code && x.playerName.toLowerCase() === state.me.name.toLowerCase())
+      );
+      list.unshift({
+        roomCode: state.code,
+        roomName: state.name || state.code,
+        playerName: state.me.name,
+        instagramHandle: state.me.instagramHandle || '',
+        avatar: state.me.avatar || '🎅',
+        updatedAt: Date.now()
+      });
+      localStorage.setItem(PROFILES_KEY, JSON.stringify(list.slice(0, 6)));
+    } catch {}
+  }
+
+  function renderSavedProfiles() {
+    const box = document.getElementById('saved-profiles-box');
+    const listEl = document.getElementById('saved-profiles-list');
+    if (!box || !listEl) return;
+    const list = getSavedProfiles();
+    if (list.length === 0) {
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    listEl.innerHTML = list.map((p, idx) => `
+      <button type="button" onclick="applySavedProfile(${idx})"
+        class="px-3 py-1.5 rounded-xl bg-slate-950/90 hover:bg-indigo-950/60 border border-slate-700 hover:border-indigo-400 text-xs text-slate-200 flex items-center gap-2 transition">
+        <span>${escapeHtml(p.avatar)}</span>
+        <span class="font-bold">${escapeHtml(p.playerName)}</span>
+        <span class="text-[10px] font-mono text-indigo-300">${escapeHtml(p.roomCode)}</span>
+      </button>
+    `).join('');
+  }
+
+  window.applySavedProfile = function (idx) {
+    const list = getSavedProfiles();
+    const p = list[idx];
+    if (!p) return;
+    switchEntryMode('join');
+    document.getElementById('join-room-code').value = p.roomCode || '';
+    document.getElementById('join-player-name').value = p.playerName || '';
+    document.getElementById('join-instagram').value = p.instagramHandle ? '@' + p.instagramHandle : '';
+    if (p.avatar) document.getElementById('entry-avatar').value = p.avatar;
+    document.getElementById('join-pin').focus();
+    playSound('click');
+  };
+
+  window.clearSavedProfiles = function () {
+    localStorage.removeItem(PROFILES_KEY);
+    renderSavedProfiles();
+    playSound('click');
+  };
+
+  function updateChristmasTimers() {
+    const now = new Date();
+    let target = new Date(now.getFullYear(), 11, 25, 0, 0, 0);
+    if (now > target) {
+      // If between Dec 25 and Dec 31, show 00s if it's Dec 25, otherwise next year
+      if (now.getMonth() === 11 && now.getDate() === 25) {
+        target = now;
+      } else {
+        target = new Date(now.getFullYear() + 1, 11, 25, 0, 0, 0);
+      }
+    }
+
+    const diffMs = Math.max(0, target.getTime() - now.getTime());
+    const totalSecs = Math.floor(diffMs / 1000);
+    const days = Math.floor(totalSecs / 86400);
+    const hours = Math.floor((totalSecs % 86400) / 3600);
+    const mins = Math.floor((totalSecs % 3600) / 60);
+    const secs = totalSecs % 60;
+
+    const pad = (n) => String(n).padStart(2, '0');
+    const entryEl = document.getElementById('entry-xmas-timer');
+    if (entryEl) {
+      entryEl.textContent = diffMs === 0
+        ? 'IT IS CHRISTMAS DAY! 🎄'
+        : `${pad(days)}d : ${pad(hours)}h : ${pad(mins)}m : ${pad(secs)}s`;
+    }
+    const dEl = document.getElementById('xmas-cd-days');
+    const hEl = document.getElementById('xmas-cd-hours');
+    const mEl = document.getElementById('xmas-cd-mins');
+    const sEl = document.getElementById('xmas-cd-secs');
+    if (dEl) dEl.textContent = pad(days);
+    if (hEl) hEl.textContent = pad(hours);
+    if (mEl) mEl.textContent = pad(mins);
+    if (sEl) sEl.textContent = pad(secs);
+  }
+
   function showAuthScreen() {
     document.documentElement.classList.remove('is-authenticated');
     document.getElementById('login-screen').classList.remove('hidden');
     document.getElementById('main-app').classList.add('hidden');
+    renderSavedProfiles();
   }
 
   function enterMainApp(token, initialState) {
     authToken = token;
     localStorage.setItem(TOKEN_KEY, token);
     roomState = initialState;
+    saveProfileLocally(initialState);
     chitFlipped = !!(initialState && initialState.me && initialState.me.hasPeeked);
     secretBlurred = false;
 
@@ -452,6 +558,34 @@
   // ==========================================
   // GAME ACTIONS
   // ==========================================
+  window.exportRoomBackup = async function () {
+    if (!authToken || !roomState) return;
+    try {
+      const res = await fetch('/api/rooms/backup', {
+        headers: { Authorization: `Bearer ${authToken}` }
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not export backup');
+      const blob = new Blob([JSON.stringify(data.backup, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `chrismaverse-${roomState.code}-backup.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Room backup downloaded! Keep it safe to restore anytime.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  };
+
+  window.triggerBackupRestore = function () {
+    const input = document.getElementById('restore-backup-file');
+    if (input) input.click();
+  };
+
   window.copyInviteLink = function () {
     if (!roomState) return;
     const url = `${window.location.origin}/?room=${encodeURIComponent(roomState.code)}`;
@@ -686,15 +820,17 @@
 
     document.getElementById('lobby-budget').textContent = roomState.budget || 'Fun Surprise';
     document.getElementById('lobby-player-count').textContent = roomState.players.length;
+    updateChristmasTimers();
 
-    // Christmas countdown pill
-    const xmasEl = document.getElementById('christmas-countdown-pill');
-    if (xmasEl) {
-      const now = new Date();
-      let xmas = new Date(now.getFullYear(), 11, 25);
-      if (now > xmas) xmas = new Date(now.getFullYear() + 1, 11, 25);
-      const diffDays = Math.max(0, Math.ceil((xmas - now) / (1000 * 60 * 60 * 24)));
-      xmasEl.textContent = diffDays === 0 ? '🎄 IT IS CHRISTMAS!' : `🎄 ${diffDays}d till Dec 25 Reveal`;
+    const dbPill = document.getElementById('db-status-pill');
+    if (dbPill) {
+      if (roomState.persistentDb) {
+        dbPill.className = 'px-2.5 py-1 rounded-full text-[10px] font-mono font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+        dbPill.textContent = '🗄️ Cloud DB Saved';
+      } else {
+        dbPill.className = 'px-2.5 py-1 rounded-full text-[10px] font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30';
+        dbPill.textContent = '💾 File Storage (Set DATABASE_URL for cloud persistence)';
+      }
     }
 
     const pill = document.getElementById('phase-pill');
@@ -720,6 +856,7 @@
       subtext.textContent = 'Check the Grand Reveal tab to see the full Chris Ma — Chris Child chain & award winners!';
     }
 
+    document.getElementById('btn-export-backup').classList.toggle('hidden', !isHost);
     document.getElementById('btn-add-bot').classList.toggle('hidden', !(isHost && phase === 'lobby'));
     document.getElementById('btn-manual-pick').classList.toggle('hidden', !(isHost && phase === 'lobby'));
     document.getElementById('btn-draw-chits').classList.toggle('hidden', !(isHost && phase === 'lobby'));
@@ -1332,11 +1469,41 @@
       chatInput.value = '';
       playSound('click');
     });
+
+    const restoreInput = document.getElementById('restore-backup-file');
+    if (restoreInput) {
+      restoreInput.addEventListener('change', async (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const backup = JSON.parse(text);
+          const hostPin = prompt(`Enter the Host PIN for room "${backup.code}" to restore it:`);
+          if (!hostPin) return;
+          const res = await fetch('/api/rooms/restore', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ backup, hostPin })
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Restore failed');
+          playSound('win');
+          enterMainApp(data.token, data.state);
+          showToast(`Room ${data.roomCode} restored completely!`, 'success');
+        } catch (err) {
+          showToast(err.message, 'error');
+        } finally {
+          restoreInput.value = '';
+        }
+      });
+    }
   }
 
   async function bootstrap() {
     initBackgroundCanvas();
     updateSoundIcon();
+    updateChristmasTimers();
+    setInterval(updateChristmasTimers, 1000);
     bindForms();
 
     const params = new URLSearchParams(window.location.search);
@@ -1344,6 +1511,14 @@
     if (urlRoom) {
       document.getElementById('join-room-code').value = urlRoom.toUpperCase();
       switchEntryMode('join');
+    } else {
+      const saved = getSavedProfiles();
+      if (saved.length > 0) {
+        const last = saved[0];
+        document.getElementById('join-room-code').value = last.roomCode || '';
+        document.getElementById('join-player-name').value = last.playerName || '';
+        document.getElementById('join-instagram').value = last.instagramHandle ? '@' + last.instagramHandle : '';
+      }
     }
 
     if (authToken) {

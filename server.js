@@ -768,6 +768,55 @@ app.get('/api/rooms/me', (req, res) => {
   }
 });
 
+// Host-only full room backup export
+app.get('/api/rooms/backup', (req, res) => {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Missing token' });
+  }
+  try {
+    const decoded = jwt.verify(auth.split(' ')[1], JWT_SECRET);
+    const room = rooms.get(decoded.roomCode);
+    if (!room) return res.status(404).json({ error: 'Room not found' });
+    if (room.hostId !== decoded.playerId) {
+      return res.status(403).json({ error: 'Only the room host can export a room backup.' });
+    }
+    res.json({ backup: room });
+  } catch (err) {
+    res.status(401).json({ error: 'Session expired' });
+  }
+});
+
+// Restore room from a Host backup JSON (requires host PIN verification)
+app.post('/api/rooms/restore', (req, res) => {
+  const { backup, hostPin } = req.body || {};
+  if (!backup || !backup.code || !Array.isArray(backup.players) || !backup.hostId) {
+    return res.status(400).json({ error: 'Invalid room backup file.' });
+  }
+  const code = sanitizeRoomCode(backup.code);
+  const host = backup.players.find((p) => p.id === backup.hostId);
+  if (!host || !host.pinHash) {
+    return res.status(400).json({ error: 'Backup is missing host credentials.' });
+  }
+  if (!hostPin || !bcrypt.compareSync(String(hostPin).trim(), host.pinHash)) {
+    return res.status(401).json({ error: 'Incorrect Host PIN for this room backup.' });
+  }
+  if (rooms.has(code)) {
+    return res.status(409).json({ error: `Room "${code}" is already active on the server.` });
+  }
+
+  backup.code = code;
+  rooms.set(code, backup);
+  saveRooms(true);
+
+  const token = createToken(code, host);
+  res.json({
+    token,
+    roomCode: code,
+    state: buildClientState(backup, host.id)
+  });
+});
+
 // ==========================================
 // SOCKET.IO REAL-TIME ENGINE
 // ==========================================
