@@ -1,0 +1,14 @@
+name: Keep Render Alive
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping ChrisMaVerse on Render
+        run: |
+          curl -fsSL --retry 3 --max-time 30 https://chris-ma-chris-child.onrender.com/ping
