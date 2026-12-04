@@ -316,9 +316,12 @@
         <!-- Phase Status Banner -->
         <div class="glass-panel rounded-3xl p-5 sm:p-6 border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
-            <div class="flex items-center gap-2 mb-1">
+            <div class="flex items-center gap-2 mb-1 flex-wrap">
               <span id="phase-pill" class="px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">
                 Waiting in Lobby
+              </span>
+              <span id="christmas-countdown-pill" class="px-3 py-1 rounded-full text-[11px] font-mono font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                🎄 Dec 25 Reveal
               </span>
               <span class="text-xs text-slate-400 font-mono">Budget: <strong class="text-slate-200" id="lobby-budget">₹200</strong></span>
             </div>
@@ -326,7 +329,7 @@
               Gathering Friends for Chit Draw 🎄
             </h2>
             <p class="text-xs sm:text-sm text-slate-400 mt-1" id="lobby-subtext">
-              Share your room code so at least 3 players can join, fill out your gift hints, then draw chits!
+              Share your room code so at least 3 players can join, then lock in everyone's Chris Child once until Christmas!
             </p>
           </div>
 
@@ -340,15 +343,33 @@
               <i class="fa-solid fa-robot"></i>
               <span>+ AI Player</span>
             </button>
+            <button id="btn-manual-pick" onclick="startManualPick()" class="hidden px-4 py-2.5 rounded-xl bg-indigo-600/80 hover:bg-indigo-500 border border-indigo-400/50 text-white text-xs font-bold transition flex items-center gap-2 shadow-md">
+              <i class="fa-solid fa-hand-pointer"></i>
+              <span>Let Players Pick Once</span>
+            </button>
             <button id="btn-draw-chits" onclick="drawChits()" class="hidden px-5 py-2.5 rounded-xl btn-glow-festive text-white text-xs font-black transition flex items-center gap-2 shadow-lg">
               <i class="fa-solid fa-shuffle"></i>
-              <span>Draw Chits & Start!</span>
+              <span>Draw Chits & Lock Till Christmas!</span>
             </button>
             <button id="btn-trigger-reveal" onclick="confirmGrandReveal()" class="hidden px-5 py-2.5 rounded-xl btn-glow-primary text-white text-xs font-black transition flex items-center gap-2 shadow-lg">
               <i class="fa-solid fa-champagne-glasses"></i>
-              <span>Trigger Grand Reveal 🎉</span>
+              <span>Christmas Grand Reveal 🎉</span>
             </button>
           </div>
+        </div>
+
+        <!-- ONE-TIME CHRIS CHILD PICKER (Shown only in Manual Pick mode before player locks in their choice) -->
+        <div id="manual-pick-section" class="hidden glass-panel rounded-3xl p-6 border border-indigo-500/40 space-y-4">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <span class="px-3 py-1 rounded-full text-[10px] font-mono uppercase tracking-wider bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">
+                🔒 One-Time Selection
+              </span>
+              <h3 class="text-xl sm:text-2xl font-black text-white font-heading mt-2">Choose Your Chris Child (Locked Until Christmas!)</h3>
+              <p class="text-xs text-slate-300 mt-0.5">Pick one person below. Once chosen, they stay your Chris Child permanently until the Christmas Reveal!</p>
+            </div>
+          </div>
+          <div id="manual-pick-grid" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3"></div>
         </div>
 
         <!-- SECRET CHIT CARD (Shown during 'playing' or 'revealed') -->
@@ -373,7 +394,7 @@
               <div class="chit-face chit-back glass-panel rounded-3xl p-6 sm:p-8 border border-emerald-500/50 flex flex-col justify-between bg-gradient-to-br from-emerald-950/50 via-slate-900/90 to-indigo-950/60">
                 <div class="flex items-center justify-between gap-2">
                   <span class="px-3 py-1 rounded-full text-[10px] font-mono uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                    🤫 Top Secret Pairing
+                    🔒 Locked Till Christmas
                   </span>
                   <button type="button" onclick="event.stopPropagation(); togglePrivacyBlur()" id="btn-privacy-blur" class="px-3 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-slate-200 flex items-center gap-1.5 transition">
                     <i class="fa-solid fa-eye-slash"></i>
@@ -521,7 +542,9 @@
                 🎁
               </div>
               <div>
-                <div class="text-[11px] font-mono uppercase tracking-wider text-emerald-400 font-bold">You are the Secret Chris Ma for:</div>
+                <div class="text-[11px] font-mono uppercase tracking-wider text-emerald-400 font-bold flex items-center gap-2 flex-wrap">
+                  <span>Your Permanent Chris Child (Locked Till Christmas):</span>
+                </div>
                 <div class="flex items-center gap-2.5 flex-wrap">
                   <h2 id="my-child-name" class="text-2xl sm:text-3xl font-black text-white font-heading">—</h2>
                   <span id="my-child-ig-badge" class="hidden px-2.5 py-1 rounded-xl bg-pink-500/15 border border-pink-500/30 text-pink-300 text-xs font-mono"></span>
@@ -751,7 +774,7 @@
           <p class="text-sm text-slate-300 mt-1.5">Every Secret Chris Ma & Chris Child pairing is now unmasked!</p>
           <button id="btn-next-round" onclick="startNextRound()" class="hidden mt-5 px-6 py-3 rounded-2xl btn-glow-festive text-white text-xs font-black shadow-lg inline-flex items-center gap-2">
             <i class="fa-solid fa-rotate-right"></i>
-            <span>Start Next Round (Keep XP & Players)</span>
+            <span>Start New Christmas Season (Keep XP & Players)</span>
           </button>
         </div>
 

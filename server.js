@@ -8,6 +8,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const cors = require('cors');
 const { v4: uuidv4 } = require('uuid');
+const { Pool } = require('pg');
 const {
   normalizeInstagramHandle,
   isValidInstagramHandle,
@@ -33,7 +34,7 @@ app.get(['/ping', '/health', '/api/ping'], (req, res) => {
   res.status(200).json({ status: 'ok', uptime: process.uptime(), timestamp: Date.now() });
 });
 
-// Persistence setup
+// Persistence setup (PostgreSQL when DATABASE_URL is set, plus local JSON fallback)
 const DATA_DIR = path.join(__dirname, 'data');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
 
@@ -41,10 +42,39 @@ if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
+const pgPool = process.env.DATABASE_URL
+  ? new Pool({
+      connectionString: process.env.DATABASE_URL,
+      ssl: process.env.DATABASE_URL.includes('localhost') ? false : { rejectUnauthorized: false }
+    })
+  : null;
+
 // Map<roomCode, RoomObject>
 const rooms = new Map();
 
-function loadRooms() {
+async function initStorage() {
+  if (pgPool) {
+    try {
+      await pgPool.query(`
+        CREATE TABLE IF NOT EXISTS chrismaverse_rooms (
+          code TEXT PRIMARY KEY,
+          data JSONB NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      const { rows } = await pgPool.query('SELECT code, data FROM chrismaverse_rooms');
+      rows.forEach((row) => {
+        if (row && row.code && row.data) {
+          rooms.set(row.code, row.data);
+        }
+      });
+      console.log(`🗄️ Loaded ${rooms.size} room(s) from PostgreSQL`);
+      return;
+    } catch (err) {
+      console.error('PostgreSQL init error, falling back to JSON file:', err.message);
+    }
+  }
+
   try {
     if (fs.existsSync(ROOMS_FILE)) {
       const raw = JSON.parse(fs.readFileSync(ROOMS_FILE, 'utf-8'));
@@ -55,18 +85,29 @@ function loadRooms() {
       }
     }
   } catch (err) {
-    console.error('Error loading rooms:', err);
+    console.error('Error loading rooms from JSON:', err);
   }
 }
 
 let saveTimer = null;
 function saveRooms(immediate = false) {
-  const persist = () => {
+  const persist = async () => {
     try {
       const arr = Array.from(rooms.values());
       const tmpFile = ROOMS_FILE + '.tmp';
       fs.writeFileSync(tmpFile, JSON.stringify(arr, null, 2));
       fs.renameSync(tmpFile, ROOMS_FILE);
+
+      if (pgPool) {
+        for (const r of arr) {
+          await pgPool.query(
+            `INSERT INTO chrismaverse_rooms (code, data, updated_at)
+             VALUES ($1, $2::jsonb, NOW())
+             ON CONFLICT (code) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+            [r.code, JSON.stringify(r)]
+          );
+        }
+      }
     } catch (err) {
       console.error('Error saving rooms:', err);
     }
@@ -79,8 +120,6 @@ function saveRooms(immediate = false) {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(persist, 150);
 }
-
-loadRooms();
 
 // Track online sockets: Map<socketId, { roomCode, playerId }>
 const socketSessions = new Map();
@@ -132,6 +171,22 @@ function getMaOf(room, childId) {
 
 function findPlayer(room, playerId) {
   return room.players.find((p) => p.id === playerId) || null;
+}
+
+function getValidManualTargets(room, pickerId) {
+  const assignments = room.assignments || {};
+  const claimedIds = new Set(Object.values(assignments));
+  const candidates = room.players.filter((p) => p.id !== pickerId && !claimedIds.has(p.id));
+  const remainingOtherPickers = room.players.filter((p) => p.id !== pickerId && !assignments[p.id]);
+
+  // If exactly 1 other picker remains and they are unclaimed, picking anyone else would trap them with themselves
+  if (remainingOtherPickers.length === 1) {
+    const lastPicker = remainingOtherPickers[0];
+    if (!claimedIds.has(lastPicker.id) && candidates.some((c) => c.id === lastPicker.id)) {
+      return [lastPicker];
+    }
+  }
+  return candidates;
 }
 
 // Build strictly privacy-safe state for a specific player
@@ -232,14 +287,28 @@ function buildClientState(room, viewerId) {
     };
   }
 
+  const unclaimedChildren =
+    room.phase === 'playing' && room.pickMode === 'manual' && !myChildId
+      ? getValidManualTargets(room, viewerId).map((p) => ({
+          id: p.id,
+          name: p.name,
+          avatar: p.avatar,
+          instagramHandle: p.instagramHandle || ''
+        }))
+      : [];
+
   return {
     code: room.code,
     name: room.name,
     budget: room.budget || 'Fun & Thoughtful',
     roundNumber: room.roundNumber || 1,
     phase: room.phase,
+    pickMode: room.pickMode || 'random',
+    seasonStartedAt: room.seasonStartedAt || null,
+    persistentDb: Boolean(pgPool),
     hostId: room.hostId,
     isDemoRoom: !!room.isDemoRoom,
+    unclaimedChildren,
     me: viewer
       ? {
           id: viewer.id,
@@ -852,6 +921,8 @@ io.on('connection', (socket) => {
     }
 
     r.assignments = assignments;
+    r.pickMode = 'random';
+    r.seasonStartedAt = new Date().toISOString();
     r.phase = 'playing';
     r.tasks = [];
     r.secretThreads = {};
@@ -864,13 +935,92 @@ io.on('connection', (socket) => {
     pushFeedItem(r, {
       type: 'draw',
       icon: '✉️',
-      text: `Chits have been drawn for Round #${r.roundNumber}! Everyone has a secret Chris Child & a secret Chris Ma!`
+      text: `Chits drawn & locked until Christmas! Everyone now has their permanent Chris Child for the season!`
     });
 
     saveRooms(true);
     broadcastRoomState(r);
     io.to(r.code).emit('chits_drawn_event', { roundNumber: r.roundNumber });
     triggerBotStartupActions(r);
+  });
+
+  // Start Manual Pick Mode (Each player picks their Chris Child ONCE and keeps them till Christmas)
+  socket.on('start_manual_pick', () => {
+    const r = rooms.get(socket.roomCode);
+    if (!r) return;
+    if (r.hostId !== socket.playerId) {
+      return socket.emit('toast', { type: 'error', message: 'Only the room host can start the season!' });
+    }
+    if (r.phase !== 'lobby') return;
+    if (r.players.length < 3) {
+      return socket.emit('toast', { type: 'error', message: 'Need at least 3 players to start! Invite friends or add AI players.' });
+    }
+
+    r.assignments = {};
+    r.pickMode = 'manual';
+    r.seasonStartedAt = new Date().toISOString();
+    r.phase = 'playing';
+    r.tasks = [];
+    r.secretThreads = {};
+    r.guesses = {};
+    r.awards = [];
+    r.players.forEach((p) => {
+      p.hasPeeked = false;
+    });
+
+    pushFeedItem(r, {
+      type: 'draw',
+      icon: '🔒',
+      text: `Season opened! Everyone can now choose their Chris Child ONCE — locked until Christmas!`
+    });
+
+    saveRooms(true);
+    broadcastRoomState(r);
+    io.to(r.code).emit('chits_drawn_event', { roundNumber: r.roundNumber, pickMode: 'manual' });
+  });
+
+  // Player locks in their ONE-TIME Chris Child choice until Christmas
+  socket.on('pick_my_child', ({ childId }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing' || r.pickMode !== 'manual') return;
+
+    const me = findPlayer(r, socket.playerId);
+    if (!me) return;
+
+    if (r.assignments[me.id]) {
+      return socket.emit('toast', {
+        type: 'error',
+        message: 'Your Chris Child is already locked until Christmas and cannot be changed!'
+      });
+    }
+
+    if (!childId || childId === me.id) {
+      return socket.emit('toast', { type: 'error', message: 'You cannot pick yourself as your Chris Child!' });
+    }
+
+    const child = findPlayer(r, childId);
+    if (!child) {
+      return socket.emit('toast', { type: 'error', message: 'Selected player not found.' });
+    }
+
+    const validTargets = getValidManualTargets(r, me.id);
+    if (!validTargets.some((t) => t.id === child.id)) {
+      return socket.emit('toast', {
+        type: 'error',
+        message: `${child.name} cannot be picked right now (either already claimed or reserved so everyone gets a valid Chris Child).`
+      });
+    }
+
+    r.assignments[me.id] = child.id;
+    me.hasPeeked = true;
+    me.xp = (me.xp || 0) + 15;
+
+    saveRooms(true);
+    broadcastRoomState(r);
+    socket.emit('toast', {
+      type: 'success',
+      message: `${child.name} is now locked as your Chris Child until Christmas! 🎄`
+    });
   });
 
   // Mark chit as peeked
@@ -1342,6 +1492,8 @@ io.on('connection', (socket) => {
 
     r.phase = 'lobby';
     r.roundNumber = (r.roundNumber || 1) + 1;
+    r.pickMode = 'random';
+    r.seasonStartedAt = null;
     r.assignments = {};
     r.tasks = [];
     r.secretThreads = {};
@@ -1354,7 +1506,7 @@ io.on('connection', (socket) => {
     pushFeedItem(r, {
       type: 'system',
       icon: '🔄',
-      text: `Round #${r.roundNumber} Lobby opened! Waiting for the host to draw fresh chits.`
+      text: `Christmas Season #${r.roundNumber} Lobby opened! Waiting for the host to lock in chits.`
     });
 
     saveRooms(true);
@@ -1383,6 +1535,8 @@ io.on('connection', (socket) => {
   });
 });
 
-server.listen(PORT, () => {
-  console.log(`🎄 ChrisMaVerse (Chris Ma Chris Child) running on http://localhost:${PORT}`);
+initStorage().then(() => {
+  server.listen(PORT, () => {
+    console.log(`🎄 ChrisMaVerse (Chris Ma Chris Child) running on http://localhost:${PORT}`);
+  });
 });

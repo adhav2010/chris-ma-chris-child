@@ -332,10 +332,14 @@
       renderAll();
     });
 
-    socket.on('chits_drawn_event', () => {
+    socket.on('chits_drawn_event', (payload) => {
       playSound('win');
       fireConfetti(false);
-      showToast('Chits have been drawn! Tap your sealed envelope to peek at your Chris Child.', 'festive', 'Chits Drawn! ✉️');
+      if (payload && payload.pickMode === 'manual') {
+        showToast('Choose your Chris Child once — they will stay locked until Christmas!', 'festive', 'Season Started! 🔒');
+      } else {
+        showToast('Chits drawn & locked until Christmas! Tap your sealed envelope to see your Chris Child.', 'festive', 'Locked Till Christmas! ✉️');
+      }
       switchTab('chit');
     });
 
@@ -476,6 +480,21 @@
   window.drawChits = function () {
     if (!socket) return;
     socket.emit('draw_chits');
+  };
+
+  window.startManualPick = function () {
+    if (!socket) return;
+    socket.emit('start_manual_pick');
+  };
+
+  window.pickMyChild = function (childId, childName) {
+    if (!socket) return;
+    if (confirm(`Lock in ${childName} as your permanent Chris Child until Christmas? This cannot be changed!`)) {
+      socket.emit('pick_my_child', { childId });
+      chitFlipped = true;
+      playSound('win');
+      fireConfetti(false);
+    }
   };
 
   window.flipSecretChit = function () {
@@ -668,34 +687,75 @@
     document.getElementById('lobby-budget').textContent = roomState.budget || 'Fun Surprise';
     document.getElementById('lobby-player-count').textContent = roomState.players.length;
 
+    // Christmas countdown pill
+    const xmasEl = document.getElementById('christmas-countdown-pill');
+    if (xmasEl) {
+      const now = new Date();
+      let xmas = new Date(now.getFullYear(), 11, 25);
+      if (now > xmas) xmas = new Date(now.getFullYear() + 1, 11, 25);
+      const diffDays = Math.max(0, Math.ceil((xmas - now) / (1000 * 60 * 60 * 24)));
+      xmasEl.textContent = diffDays === 0 ? '🎄 IT IS CHRISTMAS!' : `🎄 ${diffDays}d till Dec 25 Reveal`;
+    }
+
     const pill = document.getElementById('phase-pill');
     const headline = document.getElementById('lobby-headline');
     const subtext = document.getElementById('lobby-subtext');
 
     if (phase === 'lobby') {
       pill.className = 'px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider bg-indigo-500/20 text-indigo-300 border border-indigo-500/40';
-      pill.textContent = `Round #${roomState.roundNumber} · Lobby`;
-      headline.textContent = 'Gathering Friends for Chit Draw 🎄';
-      subtext.textContent = 'Share your room code so at least 3 players can join, add your gift hints, then draw chits!';
+      pill.textContent = `Christmas Season #${roomState.roundNumber} · Lobby`;
+      headline.textContent = 'Gathering Friends for Christmas Pairing 🎄';
+      subtext.textContent = 'Once at least 3 players join, draw chits (or pick once) to lock everyone\'s Chris Child until Christmas!';
     } else if (phase === 'playing') {
       pill.className = 'px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 animate-pulse';
-      pill.textContent = `Round #${roomState.roundNumber} · Live Game`;
-      headline.textContent = 'Chits Drawn! Complete Dares & Hunt Clues 🎭';
-      subtext.textContent = 'Send secret dares to your Chris Child, finish dares from your Chris Ma, and lock in your suspect guess!';
+      pill.textContent = `Season #${roomState.roundNumber} · Locked Till Christmas`;
+      headline.textContent = roomState.myChrisChild
+        ? `${roomState.myChrisChild.name} is Your Chris Child Till Christmas! 🔒`
+        : 'Pick Your Chris Child Once (Locked Till Christmas) 🔒';
+      subtext.textContent = 'Your Chris Child never changes! Keep sending new dares & clues every day until the Christmas Grand Reveal.';
     } else {
       pill.className = 'px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider bg-amber-500/20 text-amber-300 border border-amber-500/40';
-      pill.textContent = `Round #${roomState.roundNumber} · Revealed`;
-      headline.textContent = 'Grand Reveal Complete! 🎉';
+      pill.textContent = `Season #${roomState.roundNumber} · Revealed`;
+      headline.textContent = 'Christmas Grand Reveal Complete! 🎉';
       subtext.textContent = 'Check the Grand Reveal tab to see the full Chris Ma — Chris Child chain & award winners!';
     }
 
     document.getElementById('btn-add-bot').classList.toggle('hidden', !(isHost && phase === 'lobby'));
+    document.getElementById('btn-manual-pick').classList.toggle('hidden', !(isHost && phase === 'lobby'));
     document.getElementById('btn-draw-chits').classList.toggle('hidden', !(isHost && phase === 'lobby'));
     document.getElementById('btn-trigger-reveal').classList.toggle('hidden', !(isHost && phase === 'playing'));
 
-    // Chit Card Section
+    // One-Time Manual Pick Section
+    const manualSection = document.getElementById('manual-pick-section');
+    const manualGrid = document.getElementById('manual-pick-grid');
+    const needsManualPick = phase === 'playing' && roomState.pickMode === 'manual' && !roomState.myChrisChild;
+    if (manualSection && manualGrid) {
+      manualSection.classList.toggle('hidden', !needsManualPick);
+      if (needsManualPick) {
+        const candidates = roomState.unclaimedChildren || [];
+        if (candidates.length === 0) {
+          manualGrid.innerHTML = '<div class="col-span-full text-xs text-slate-400">Waiting for players...</div>';
+        } else {
+          manualGrid.innerHTML = candidates.map((c) => `
+            <button type="button" onclick="pickMyChild('${c.id}', '${escapeHtml(c.name).replace(/'/g, "\\'")}')"
+              class="glass-card rounded-2xl p-4 text-left flex items-center justify-between gap-3 hover:border-emerald-400">
+              <div class="flex items-center gap-3 min-w-0">
+                <span class="text-3xl">${escapeHtml(c.avatar)}</span>
+                <div class="min-w-0">
+                  <div class="text-sm font-black text-white truncate">${escapeHtml(c.name)}</div>
+                  ${c.instagramHandle ? `<div class="text-[11px] font-mono text-pink-300 truncate">@${escapeHtml(c.instagramHandle)}</div>` : ''}
+                </div>
+              </div>
+              <span class="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-bold shrink-0">Choose 🔒</span>
+            </button>
+          `).join('');
+        }
+      }
+    }
+
+    // Chit Card Section (shown once player has an assigned Chris Child or in random mode / revealed)
     const chitSection = document.getElementById('chit-reveal-section');
-    if (phase === 'playing' || phase === 'revealed') {
+    if ((phase === 'playing' && !needsManualPick) || phase === 'revealed') {
       chitSection.classList.remove('hidden');
       const cardInner = document.getElementById('chit-card-inner');
       cardInner.classList.toggle('is-flipped', chitFlipped || phase === 'revealed');
@@ -792,6 +852,15 @@
     const child = roomState.myChrisChild;
     document.getElementById('my-child-avatar').textContent = child.avatar || '🎁';
     document.getElementById('my-child-name').textContent = child.name;
+
+    // Auto-compute Season Day label if the user hasn't customized it
+    const dayInput = document.getElementById('dare-day-input');
+    if (dayInput && document.activeElement !== dayInput && roomState.seasonStartedAt) {
+      const daysElapsed = Math.max(1, Math.floor((Date.now() - new Date(roomState.seasonStartedAt).getTime()) / (1000 * 60 * 60 * 24)) + 1);
+      if (/^Day \d+ Dare$/i.test(dayInput.value.trim()) || !dayInput.value.trim()) {
+        dayInput.value = `Day ${daysElapsed} Dare`;
+      }
+    }
 
     const childIgBadge = document.getElementById('my-child-ig-badge');
     if (childIgBadge) {
