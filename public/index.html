@@ -1,0 +1,784 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ChrisMaVerse — Play Chris Ma & Chris Child</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="/socket.io/socket.io.js"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
+  <link rel="stylesheet" href="/css/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.2/dist/confetti.browser.min.js"></script>
+  <script>
+    (function() {
+      try {
+        if (localStorage.getItem('chrismaverse_token')) {
+          document.documentElement.classList.add('is-authenticated');
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <style>
+    html.is-authenticated #login-screen { display: none !important; }
+    html.is-authenticated #main-app { display: flex !important; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col selection:bg-pink-500 selection:text-white relative">
+
+  <!-- Interactive Snowy Neon Particle Canvas & Ambient Orbs -->
+  <canvas id="bg-canvas"></canvas>
+  <div class="ambient-orb orb-1"></div>
+  <div class="ambient-orb orb-2"></div>
+  <div class="ambient-orb orb-3"></div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2.5 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
+
+  <!-- ========================================== -->
+  <!-- 1. ENTRY / ROOM LOBBY SCREEN -->
+  <!-- ========================================== -->
+  <div id="login-screen" class="min-h-screen flex items-center justify-center p-4 relative z-10">
+    <div class="glass-panel w-full max-w-lg p-7 sm:p-9 rounded-3xl shadow-2xl relative overflow-hidden border border-slate-700/60">
+      <div class="absolute -top-24 -right-24 w-52 h-52 bg-emerald-500/20 rounded-full blur-3xl pointer-events-none"></div>
+      <div class="absolute -bottom-24 -left-24 w-52 h-52 bg-pink-500/25 rounded-full blur-3xl pointer-events-none"></div>
+
+      <!-- Brand Header -->
+      <div class="text-center mb-6 relative">
+        <div class="inline-flex items-center justify-center w-20 h-20 rounded-3xl bg-gradient-to-tr from-emerald-500 via-indigo-600 to-pink-500 text-white text-4xl mb-3.5 shadow-xl shadow-indigo-500/30 border border-white/20 transform hover:rotate-6 transition duration-300 cursor-pointer">
+          🎄
+        </div>
+        <h1 class="text-3xl sm:text-4xl font-black tracking-tight shimmer-text font-heading">
+          ChrisMaVerse
+        </h1>
+        <p class="text-slate-400 text-xs sm:text-sm mt-1.5 font-medium">
+          Secret Chits, Anonymous Dares & Grand Reveal — ClassVerse Style
+        </p>
+      </div>
+
+      <!-- Mode Switcher Tabs -->
+      <div class="flex items-center p-1 bg-slate-900/90 rounded-2xl border border-slate-800 mb-5 shadow-inner">
+        <button type="button" onclick="switchEntryMode('join')" id="entry-tab-join" class="flex-1 py-2.5 text-xs font-black rounded-xl transition text-white bg-indigo-600 shadow-md shadow-indigo-600/30 flex items-center justify-center gap-1.5">
+          <i class="fa-solid fa-door-open text-[11px]"></i>
+          <span>Join Room</span>
+        </button>
+        <button type="button" onclick="switchEntryMode('create')" id="entry-tab-create" class="flex-1 py-2.5 text-xs font-black rounded-xl transition text-slate-400 hover:text-white flex items-center justify-center gap-1.5">
+          <i class="fa-solid fa-wand-magic-sparkles text-[11px]"></i>
+          <span>Host New Room</span>
+        </button>
+      </div>
+
+      <!-- Shared Avatar Picker -->
+      <div class="mb-4">
+        <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">Pick Your Festive Avatar</label>
+        <input type="hidden" id="entry-avatar" value="🎅">
+        <div class="grid grid-cols-5 sm:grid-cols-10 gap-1.5 p-2 rounded-2xl bg-slate-900/90 border border-slate-800" id="entry-avatar-picker">
+          <button type="button" onclick="selectEntryAvatar('🎅', this)" class="entry-avatar-btn h-9 rounded-xl text-lg flex items-center justify-center bg-indigo-600/40 border border-indigo-400 transition transform scale-105">🎅</button>
+          <button type="button" onclick="selectEntryAvatar('🤶', this)" class="entry-avatar-btn h-9 rounded-xl text-lg flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🤶</button>
+          <button type="button" onclick="selectEntryAvatar('🧝', this)" class="entry-avatar-btn h-9 rounded-xl text-lg flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🧝</button>
+          <button type="button" onclick="selectEntryAvatar('🦌', this)" class="entry-avatar-btn h-9 rounded-xl text-lg flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🦌</button>
+          <button type="button" onclick="selectEntryAvatar('⛄', this)" class="entry-avatar-btn h-9 rounded-xl text-lg flex items-center justify-center hover:bg-slate-800 border border-transparent transition">⛄</button>
+          <button type="button" onclick="selectEntryAvatar('🦊', this)" class="entry-avatar-btn h-9 rounded-xl text-lg flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🦊</button>
+          <button type="button" onclick="selectEntryAvatar('🐼', this)" class="entry-avatar-btn h-9 rounded-xl text-lg flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🐼</button>
+          <button type="button" onclick="selectEntryAvatar('🚀', this)" class="entry-avatar-btn h-9 rounded-xl text-lg flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🚀</button>
+          <button type="button" onclick="selectEntryAvatar('🦄', this)" class="entry-avatar-btn h-9 rounded-xl text-lg flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🦄</button>
+          <button type="button" onclick="selectEntryAvatar('🎁', this)" class="entry-avatar-btn h-9 rounded-xl text-lg flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🎁</button>
+        </div>
+      </div>
+
+      <!-- FORM A: JOIN EXISTING ROOM -->
+      <form id="join-form" class="space-y-3.5">
+        <div>
+          <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Room Code</label>
+          <div class="relative">
+            <span class="absolute inset-y-0 left-0 flex items-center pl-3.5 text-slate-500"><i class="fa-solid fa-hashtag"></i></span>
+            <input type="text" id="join-room-code" required placeholder="e.g. XMAS-2026"
+              class="w-full pl-10 pr-4 py-3 rounded-2xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono tracking-wider uppercase transition shadow-inner">
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Your Name</label>
+            <input type="text" id="join-player-name" required maxlength="24" placeholder="e.g. Aadhav"
+              class="w-full px-4 py-3 rounded-2xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition shadow-inner">
+          </div>
+          <div>
+            <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Secret PIN (4+ chars)</label>
+            <input type="password" id="join-pin" required minlength="4" placeholder="Protects your chit"
+              class="w-full px-4 py-3 rounded-2xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono transition shadow-inner">
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5 flex items-center justify-between">
+            <span>Instagram Account</span>
+            <span class="text-[10px] font-normal normal-case text-pink-300">Dares will be DM'd here!</span>
+          </label>
+          <div class="relative">
+            <span class="absolute inset-y-0 left-0 flex items-center pl-3.5 text-pink-400"><i class="fa-brands fa-instagram"></i></span>
+            <input type="text" id="join-instagram" required maxlength="60" placeholder="@your_instagram_handle"
+              class="w-full pl-10 pr-4 py-3 rounded-2xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500 font-mono text-sm transition shadow-inner">
+          </div>
+        </div>
+
+        <div id="join-error" class="hidden text-xs text-rose-300 bg-rose-950/60 border border-rose-800/80 p-3 rounded-xl flex items-center gap-2.5">
+          <i class="fa-solid fa-triangle-exclamation text-rose-400"></i>
+          <span id="join-error-text"></span>
+        </div>
+
+        <button type="submit" class="w-full py-3.5 px-4 rounded-2xl btn-glow-primary text-white font-bold text-sm tracking-wide shadow-lg flex items-center justify-center gap-2">
+          <span>Enter Party Room</span>
+          <i class="fa-solid fa-arrow-right text-xs"></i>
+        </button>
+      </form>
+
+      <!-- FORM B: CREATE NEW ROOM -->
+      <form id="create-form" class="space-y-3.5 hidden">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Party / Class Name</label>
+            <input type="text" id="create-room-name" maxlength="48" placeholder="e.g. Class 12B Chris Ma"
+              class="w-full px-4 py-3 rounded-2xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500 transition shadow-inner">
+          </div>
+          <div>
+            <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Gift Budget / Rule</label>
+            <input type="text" id="create-budget" maxlength="40" placeholder="e.g. ₹200 max / Treats"
+              class="w-full px-4 py-3 rounded-2xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500 transition shadow-inner">
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Custom Room Code (optional)</label>
+          <input type="text" id="create-room-code" maxlength="20" placeholder="Leave blank to auto-generate (e.g. XMAS-4821)"
+            class="w-full px-4 py-3 rounded-2xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono uppercase transition shadow-inner">
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Host Name</label>
+            <input type="text" id="create-player-name" required maxlength="24" placeholder="Your Name"
+              class="w-full px-4 py-3 rounded-2xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500 transition shadow-inner">
+          </div>
+          <div>
+            <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Secret PIN (4+ chars)</label>
+            <input type="password" id="create-pin" required minlength="4" placeholder="Protects your chit"
+              class="w-full px-4 py-3 rounded-2xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono transition shadow-inner">
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5 flex items-center justify-between">
+            <span>Host Instagram Account</span>
+            <span class="text-[10px] font-normal normal-case text-pink-300">Dares will be DM'd here!</span>
+          </label>
+          <div class="relative">
+            <span class="absolute inset-y-0 left-0 flex items-center pl-3.5 text-pink-400"><i class="fa-brands fa-instagram"></i></span>
+            <input type="text" id="create-instagram" required maxlength="60" placeholder="@your_instagram_handle"
+              class="w-full pl-10 pr-4 py-3 rounded-2xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500 font-mono text-sm transition shadow-inner">
+          </div>
+        </div>
+
+        <div id="create-error" class="hidden text-xs text-rose-300 bg-rose-950/60 border border-rose-800/80 p-3 rounded-xl flex items-center gap-2.5">
+          <i class="fa-solid fa-triangle-exclamation text-rose-400"></i>
+          <span id="create-error-text"></span>
+        </div>
+
+        <button type="submit" class="w-full py-3.5 px-4 rounded-2xl btn-glow-festive text-white font-bold text-sm tracking-wide shadow-lg flex items-center justify-center gap-2">
+          <span>Create Room & Get Invite Link</span>
+          <i class="fa-solid fa-sparkles text-xs"></i>
+        </button>
+      </form>
+
+      <!-- Quick Solo Demo Mode -->
+      <div class="mt-5 pt-4 border-t border-slate-800/90 text-center">
+        <p class="text-[11px] text-slate-400 mb-2.5">Want to try Chris Ma — Chris Child right now by yourself?</p>
+        <button type="button" onclick="launchDemoRoom()" class="w-full py-2.5 px-4 rounded-2xl bg-slate-900/90 hover:bg-slate-800 border border-amber-500/40 hover:border-amber-400 text-amber-300 text-xs font-bold transition flex items-center justify-center gap-2 shadow-inner">
+          <i class="fa-solid fa-bolt text-amber-400"></i>
+          <span>Launch Instant Demo Room (With 4 AI Classmates)</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================== -->
+  <!-- 2. MAIN APP CONTAINER -->
+  <!-- ========================================== -->
+  <div id="main-app" class="hidden flex-1 flex flex-col h-screen overflow-hidden relative z-10">
+
+    <!-- Top Navigation Header -->
+    <header class="glass-panel border-b border-slate-800/90 z-20 shrink-0">
+      <div class="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2">
+        <!-- Brand & Room Code -->
+        <div class="flex items-center gap-2.5 min-w-0">
+          <div class="w-10 h-10 rounded-2xl bg-gradient-to-tr from-emerald-500 via-indigo-600 to-pink-500 flex items-center justify-center text-xl shadow-lg shadow-indigo-500/30 border border-white/20 shrink-0">
+            🎄
+          </div>
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <h1 class="text-base sm:text-lg font-black tracking-tight text-white leading-none font-heading truncate" id="header-room-name">
+                ChrisMaVerse
+              </h1>
+              <span id="header-round-badge" class="hidden sm:inline-block text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                R1
+              </span>
+            </div>
+            <div class="flex items-center gap-2 mt-1">
+              <button onclick="copyInviteLink()" class="text-[11px] font-mono text-emerald-300 hover:text-emerald-200 bg-emerald-950/60 border border-emerald-500/40 px-2 py-0.5 rounded-lg flex items-center gap-1.5 transition" title="Copy Shareable Invite Link">
+                <span class="status-beacon w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                <span id="header-room-code">XMAS</span>
+                <i class="fa-regular fa-copy text-[10px] opacity-80"></i>
+              </button>
+              <span class="text-[11px] text-slate-400 font-mono hidden md:inline" id="header-online-count">1 Online</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Desktop Nav Tabs -->
+        <nav class="hidden lg:flex items-center gap-1 bg-slate-900/90 p-1.5 rounded-2xl border border-slate-800/90 shadow-inner">
+          <button onclick="switchTab('chit')" id="tab-btn-chit" class="tab-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all bg-indigo-600 text-white shadow-md shadow-indigo-600/30">
+            <i class="fa-solid fa-envelope-open-text text-xs"></i>
+            <span>Chit & Lobby</span>
+          </button>
+          <button onclick="switchTab('child')" id="tab-btn-child" class="tab-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all text-slate-400 hover:text-white hover:bg-slate-800/80">
+            <i class="fa-solid fa-gift text-xs"></i>
+            <span>My Chris Child</span>
+            <span id="badge-child-pending" class="hidden px-1.5 py-0.5 text-[10px] font-black rounded-full bg-amber-500 text-slate-950">0</span>
+          </button>
+          <button onclick="switchTab('ma')" id="tab-btn-ma" class="tab-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all text-slate-400 hover:text-white hover:bg-slate-800/80">
+            <i class="fa-solid fa-masks-theater text-xs"></i>
+            <span>My Chris Ma</span>
+            <span id="badge-ma-pending" class="hidden px-1.5 py-0.5 text-[10px] font-black rounded-full bg-pink-500 text-white animate-pulse">0</span>
+          </button>
+          <button onclick="switchTab('lounge')" id="tab-btn-lounge" class="tab-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all text-slate-400 hover:text-white hover:bg-slate-800/80">
+            <i class="fa-solid fa-comments text-xs"></i>
+            <span>Public Lounge</span>
+            <span id="badge-chat-unread" class="hidden px-1.5 py-0.5 text-[10px] font-black rounded-full bg-emerald-500 text-slate-950">0</span>
+          </button>
+          <button onclick="switchTab('reveal')" id="tab-btn-reveal" class="tab-btn hidden px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all text-amber-300 hover:text-white hover:bg-amber-500/20">
+            <i class="fa-solid fa-champagne-glasses text-xs"></i>
+            <span>Grand Reveal</span>
+          </button>
+        </nav>
+
+        <!-- Right Controls -->
+        <div class="flex items-center gap-2 shrink-0">
+          <div class="flex items-center gap-2.5 bg-slate-900/90 px-3 py-1.5 rounded-2xl border border-slate-700/70 shadow-md">
+            <span class="text-xl" id="nav-user-avatar">🎅</span>
+            <div class="hidden sm:block text-left">
+              <div class="text-xs font-bold text-white flex items-center gap-1 leading-none">
+                <span id="nav-user-name">Player</span>
+                <span id="nav-host-badge" class="hidden text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 font-mono">HOST</span>
+              </div>
+              <div class="text-[11px] text-amber-400 font-bold font-mono mt-0.5 leading-none">
+                <span id="nav-user-xp">50</span> XP
+              </div>
+            </div>
+          </div>
+
+          <button onclick="toggleSound()" id="sound-toggle-btn" class="w-9 h-9 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-slate-800 text-slate-300 flex items-center justify-center transition" title="Toggle sound effects">
+            <i id="sound-toggle-icon" class="fa-solid fa-volume-high text-xs text-indigo-400"></i>
+          </button>
+
+          <button onclick="leaveRoom()" class="w-9 h-9 rounded-xl bg-slate-900/80 hover:bg-rose-950/60 hover:text-rose-400 border border-slate-800 hover:border-rose-800/60 text-slate-400 flex items-center justify-center transition" title="Leave / Switch Room">
+            <i class="fa-solid fa-right-from-bracket text-xs"></i>
+          </button>
+        </div>
+      </div>
+
+      <!-- Mobile Tab Bar -->
+      <div class="flex lg:hidden border-t border-slate-800/80 px-2 py-1.5 justify-around bg-slate-900/95 text-[11px] overflow-x-auto gap-1">
+        <button onclick="switchTab('chit')" id="mobile-tab-btn-chit" class="px-2.5 py-1.5 rounded-lg font-bold text-indigo-400 whitespace-nowrap">
+          <i class="fa-solid fa-envelope-open-text mr-1"></i>Chit
+        </button>
+        <button onclick="switchTab('child')" id="mobile-tab-btn-child" class="px-2.5 py-1.5 rounded-lg font-bold text-slate-400 whitespace-nowrap">
+          <i class="fa-solid fa-gift mr-1"></i>Child
+        </button>
+        <button onclick="switchTab('ma')" id="mobile-tab-btn-ma" class="px-2.5 py-1.5 rounded-lg font-bold text-slate-400 whitespace-nowrap">
+          <i class="fa-solid fa-masks-theater mr-1"></i>Chris Ma
+        </button>
+        <button onclick="switchTab('lounge')" id="mobile-tab-btn-lounge" class="px-2.5 py-1.5 rounded-lg font-bold text-slate-400 whitespace-nowrap">
+          <i class="fa-solid fa-comments mr-1"></i>Lounge
+        </button>
+        <button onclick="switchTab('reveal')" id="mobile-tab-btn-reveal" class="hidden px-2.5 py-1.5 rounded-lg font-bold text-amber-300 whitespace-nowrap">
+          <i class="fa-solid fa-champagne-glasses mr-1"></i>Reveal
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Content Area -->
+    <main class="flex-1 overflow-hidden relative">
+
+      <!-- ========================================== -->
+      <!-- TAB 1: CHIT & LOBBY -->
+      <!-- ========================================== -->
+      <div id="tab-content-chit" class="h-full overflow-y-auto p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto space-y-6">
+
+        <!-- Phase Status Banner -->
+        <div class="glass-panel rounded-3xl p-5 sm:p-6 border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <div class="flex items-center gap-2 mb-1">
+              <span id="phase-pill" class="px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">
+                Waiting in Lobby
+              </span>
+              <span class="text-xs text-slate-400 font-mono">Budget: <strong class="text-slate-200" id="lobby-budget">₹200</strong></span>
+            </div>
+            <h2 class="text-2xl sm:text-3xl font-black text-white font-heading" id="lobby-headline">
+              Gathering Friends for Chit Draw 🎄
+            </h2>
+            <p class="text-xs sm:text-sm text-slate-400 mt-1" id="lobby-subtext">
+              Share your room code so at least 3 players can join, fill out your gift hints, then draw chits!
+            </p>
+          </div>
+
+          <!-- Action Buttons -->
+          <div class="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button onclick="copyInviteLink()" class="px-4 py-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold transition flex items-center gap-2">
+              <i class="fa-solid fa-share-nodes text-indigo-400"></i>
+              <span>Copy Invite Link</span>
+            </button>
+            <button id="btn-add-bot" onclick="addBotPlayer()" class="hidden px-4 py-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-amber-500/40 text-amber-300 text-xs font-bold transition flex items-center gap-2">
+              <i class="fa-solid fa-robot"></i>
+              <span>+ AI Player</span>
+            </button>
+            <button id="btn-draw-chits" onclick="drawChits()" class="hidden px-5 py-2.5 rounded-xl btn-glow-festive text-white text-xs font-black transition flex items-center gap-2 shadow-lg">
+              <i class="fa-solid fa-shuffle"></i>
+              <span>Draw Chits & Start!</span>
+            </button>
+            <button id="btn-trigger-reveal" onclick="confirmGrandReveal()" class="hidden px-5 py-2.5 rounded-xl btn-glow-primary text-white text-xs font-black transition flex items-center gap-2 shadow-lg">
+              <i class="fa-solid fa-champagne-glasses"></i>
+              <span>Trigger Grand Reveal 🎉</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- SECRET CHIT CARD (Shown during 'playing' or 'revealed') -->
+        <div id="chit-reveal-section" class="hidden grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+          <div class="lg:col-span-7 chit-perspective">
+            <div id="chit-card-inner" class="chit-inner cursor-pointer" onclick="flipSecretChit()">
+              <!-- Front: Sealed Envelope -->
+              <div class="chit-face glass-panel rounded-3xl p-6 sm:p-8 border-2 border-dashed border-amber-400/50 flex flex-col items-center justify-center text-center bg-gradient-to-br from-slate-900/90 via-indigo-950/60 to-rose-950/50">
+                <div class="w-20 h-20 rounded-3xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-4xl mb-4 animate-bounce shadow-xl shadow-amber-500/20">
+                  ✉️
+                </div>
+                <h3 class="text-2xl font-black text-white font-heading">Your Secret Chit is Ready!</h3>
+                <p class="text-sm text-slate-300 mt-1.5 max-w-sm">
+                  Make sure nobody is peeking over your shoulder, then tap this card to reveal your <span class="text-amber-300 font-bold">Chris Child</span>!
+                </p>
+                <span class="mt-5 px-5 py-2 rounded-xl btn-glow-primary text-xs font-black text-white shadow-lg">
+                  Tap to Open Chit ✨
+                </span>
+              </div>
+
+              <!-- Back: Revealed Chris Child -->
+              <div class="chit-face chit-back glass-panel rounded-3xl p-6 sm:p-8 border border-emerald-500/50 flex flex-col justify-between bg-gradient-to-br from-emerald-950/50 via-slate-900/90 to-indigo-950/60">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="px-3 py-1 rounded-full text-[10px] font-mono uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                    🤫 Top Secret Pairing
+                  </span>
+                  <button type="button" onclick="event.stopPropagation(); togglePrivacyBlur()" id="btn-privacy-blur" class="px-3 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-slate-200 flex items-center gap-1.5 transition">
+                    <i class="fa-solid fa-eye-slash"></i>
+                    <span>Hide / Blur</span>
+                  </button>
+                </div>
+
+                <div id="chit-secret-content" class="my-4 flex flex-col sm:flex-row items-center gap-4 text-center sm:text-left transition">
+                  <div id="chit-child-avatar" class="w-20 h-20 rounded-3xl bg-gradient-to-tr from-emerald-500 to-indigo-500 flex items-center justify-center text-5xl shadow-xl border border-white/20 shrink-0">
+                    🎁
+                  </div>
+                  <div>
+                    <div class="text-xs uppercase tracking-wider font-bold text-emerald-300">You are the Chris Ma for:</div>
+                    <div id="chit-child-name" class="text-3xl font-black text-white font-heading mt-0.5">—</div>
+                    <div id="chit-child-hints-inline" class="text-xs text-slate-300 mt-1.5"></div>
+                  </div>
+                </div>
+
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-800/80">
+                  <span class="text-[11px] text-slate-400">Head to <strong class="text-amber-300">My Chris Child</strong> to send dares & anonymous clues!</span>
+                  <button type="button" onclick="event.stopPropagation(); switchTab('child')" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition shadow-md">
+                    Send Them a Dare →
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Round Progress Card -->
+          <div class="lg:col-span-5 glass-panel rounded-3xl p-6 border border-slate-800 flex flex-col justify-between">
+            <div>
+              <h3 class="text-base font-black text-white font-heading flex items-center gap-2 mb-4">
+                <i class="fa-solid fa-chart-simple text-indigo-400"></i>
+                Round Progress Tracker
+              </h3>
+              <div class="space-y-4">
+                <div>
+                  <div class="flex justify-between text-xs mb-1.5">
+                    <span class="text-slate-400">Chits Opened</span>
+                    <span class="font-mono font-bold text-emerald-300" id="progress-peeked-label">0 / 0</span>
+                  </div>
+                  <div class="h-2.5 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
+                    <div id="progress-peeked-bar" class="h-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all duration-500" style="width: 0%"></div>
+                  </div>
+                </div>
+
+                <div>
+                  <div class="flex justify-between text-xs mb-1.5">
+                    <span class="text-slate-400">Chris Ma Suspect Guesses Locked</span>
+                    <span class="font-mono font-bold text-pink-300" id="progress-guessed-label">0 / 0</span>
+                  </div>
+                  <div class="h-2.5 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
+                    <div id="progress-guessed-bar" class="h-full bg-gradient-to-r from-indigo-500 to-pink-500 transition-all duration-500" style="width: 0%"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="mt-6 p-4 rounded-2xl bg-slate-900/80 border border-slate-800 text-xs text-slate-300 space-y-1.5">
+              <div class="font-bold text-amber-300 flex items-center gap-1.5">
+                <i class="fa-solid fa-lightbulb"></i> How to Play:
+              </div>
+              <p>1. Open your chit to see your <strong>Chris Child</strong>.</p>
+              <p>2. Assign fun secret dares & drop hints in <strong>My Chris Child</strong>.</p>
+              <p>3. Complete dares from your secret Chris Ma & guess who they are in <strong>My Chris Ma</strong>!</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Players Grid + My Gift Wishlist -->
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <!-- Players in Room -->
+          <div class="lg:col-span-7 glass-panel rounded-3xl p-5 sm:p-6 border border-slate-800">
+            <div class="flex items-center justify-between mb-4">
+              <h3 class="text-lg font-black text-white font-heading flex items-center gap-2">
+                <i class="fa-solid fa-users text-emerald-400"></i>
+                Players in Room (<span id="lobby-player-count">0</span>)
+              </h3>
+              <span class="text-[11px] text-slate-400 font-mono">Min 3 to start</span>
+            </div>
+            <div id="lobby-players-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-3"></div>
+          </div>
+
+          <!-- My Gift Hints / Wishlist -->
+          <div class="lg:col-span-5 glass-panel rounded-3xl p-5 sm:p-6 border border-slate-800">
+            <h3 class="text-lg font-black text-white font-heading flex items-center gap-2 mb-1">
+              <i class="fa-solid fa-heart text-pink-400"></i>
+              My Gift Hints (For My Chris Ma)
+            </h3>
+            <p class="text-xs text-slate-400 mb-4">Help your secret Chris Ma pick the perfect gift or treat for you!</p>
+
+            <form id="wishlist-form" class="space-y-3">
+              <div>
+                <label class="block text-[10px] font-bold uppercase tracking-wider text-pink-300 mb-1">My Instagram (@username)</label>
+                <div class="relative">
+                  <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-pink-400 text-xs"><i class="fa-brands fa-instagram"></i></span>
+                  <input type="text" id="wish-instagram" maxlength="60" placeholder="@your_instagram"
+                    class="w-full pl-8 pr-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500 font-mono">
+                </div>
+              </div>
+              <div>
+                <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Favorite Color / Vibe</label>
+                <input type="text" id="wish-color" maxlength="60" placeholder="e.g. Emerald green, pastel blue"
+                  class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500">
+              </div>
+              <div>
+                <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Favorite Snack / Chocolate / Drink</label>
+                <input type="text" id="wish-snack" maxlength="60" placeholder="e.g. Ferrero Rocher, iced coffee"
+                  class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500">
+              </div>
+              <div>
+                <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Hobbies & Interests</label>
+                <input type="text" id="wish-hobbies" maxlength="100" placeholder="e.g. Anime, cricket, sketching, music"
+                  class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500">
+              </div>
+              <div>
+                <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Please Avoid / Allergies</label>
+                <input type="text" id="wish-avoid" maxlength="80" placeholder="e.g. Peanuts, super spicy stuff"
+                  class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500">
+              </div>
+              <button type="submit" class="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition shadow-md">
+                Save My Gift Hints ✨
+              </button>
+            </form>
+          </div>
+        </div>
+      </div>
+
+      <!-- ========================================== -->
+      <!-- TAB 2: MY CHRIS CHILD (I AM THEIR CHRIS MA) -->
+      <!-- ========================================== -->
+      <div id="tab-content-child" class="hidden h-full overflow-y-auto p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto">
+        <div id="child-locked-banner" class="glass-panel rounded-3xl p-10 text-center max-w-lg mx-auto my-8 border border-slate-800">
+          <div class="text-5xl mb-3">🎁</div>
+          <h3 class="text-xl font-black text-white font-heading">Chits Haven't Been Drawn Yet!</h3>
+          <p class="text-xs sm:text-sm text-slate-400 mt-2">Once the host draws chits in the Lobby, your secret Chris Child and Dare Forge will unlock here.</p>
+          <button onclick="switchTab('chit')" class="mt-5 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition">Back to Lobby</button>
+        </div>
+
+        <div id="child-active-view" class="hidden space-y-6">
+          <!-- Top Chris Child Card -->
+          <div class="glass-panel rounded-3xl p-5 sm:p-6 border border-emerald-500/30 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div class="flex items-center gap-4">
+              <div id="my-child-avatar" class="w-16 h-16 rounded-2xl bg-gradient-to-tr from-emerald-500 to-teal-500 flex items-center justify-center text-4xl shadow-lg border border-white/20 shrink-0">
+                🎁
+              </div>
+              <div>
+                <div class="text-[11px] font-mono uppercase tracking-wider text-emerald-400 font-bold">You are the Secret Chris Ma for:</div>
+                <div class="flex items-center gap-2.5 flex-wrap">
+                  <h2 id="my-child-name" class="text-2xl sm:text-3xl font-black text-white font-heading">—</h2>
+                  <span id="my-child-ig-badge" class="hidden px-2.5 py-1 rounded-xl bg-pink-500/15 border border-pink-500/30 text-pink-300 text-xs font-mono"></span>
+                </div>
+              </div>
+            </div>
+            <div id="my-child-wishlist-badges" class="flex flex-wrap gap-2"></div>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <!-- Left: Dare Forge + Assigned Tasks -->
+            <div class="lg:col-span-7 space-y-6">
+              <!-- Dare Forge -->
+              <div class="glass-panel rounded-3xl p-5 sm:p-6 border border-slate-800">
+                <div class="flex items-center justify-between mb-3">
+                  <h3 class="text-lg font-black text-white font-heading flex items-center gap-2">
+                    <i class="fa-solid fa-bolt text-amber-400"></i>
+                    Assign a Secret Dare / Task
+                  </h3>
+                  <button type="button" onclick="rollRandomDare()" class="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-bold transition flex items-center gap-1.5">
+                    <i class="fa-solid fa-dice"></i>
+                    <span>Dare Roulette</span>
+                  </button>
+                </div>
+                <div id="ig-dispatch-banner" class="mb-3.5 px-3.5 py-2 rounded-xl bg-pink-950/40 border border-pink-500/30 text-[11px] text-pink-200 flex items-center gap-2">
+                  <i class="fa-brands fa-instagram text-pink-400 text-sm"></i>
+                  <span id="ig-dispatch-banner-text">Dares are automatically DM'd from @chrismachrischild</span>
+                </div>
+
+                <form id="assign-dare-form" class="space-y-3">
+                  <textarea id="dare-title-input" rows="2" maxlength="180" required placeholder="e.g. Wear something red tomorrow, or sing a Bollywood song in 2x speed!"
+                    class="w-full px-4 py-3 rounded-2xl bg-slate-900/90 border border-slate-700/80 text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500 resize-none"></textarea>
+
+                  <div class="grid grid-cols-2 gap-3">
+                    <div>
+                      <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Day / Label</label>
+                      <input type="text" id="dare-day-input" value="Day 1 Dare" maxlength="24"
+                        class="w-full px-3.5 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white focus:outline-none focus:ring-2 focus:ring-amber-500">
+                    </div>
+                    <div>
+                      <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">XP Reward</label>
+                      <select id="dare-xp-select" class="w-full px-3.5 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white focus:outline-none focus:ring-2 focus:ring-amber-500">
+                        <option value="25">25 XP (Easy)</option>
+                        <option value="50" selected>50 XP (Fun)</option>
+                        <option value="100">100 XP (Epic Dare)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <button type="submit" class="w-full py-3 rounded-2xl btn-glow-festive text-white text-xs font-black tracking-wide transition shadow-lg">
+                    Send Secret Dare Anonymously 🎭
+                  </button>
+                </form>
+              </div>
+
+              <!-- Dares Sent List -->
+              <div class="glass-panel rounded-3xl p-5 sm:p-6 border border-slate-800">
+                <h3 class="text-base font-black text-white font-heading mb-3">Dares You Assigned</h3>
+                <div id="tasks-for-child-list" class="space-y-3"></div>
+              </div>
+            </div>
+
+            <!-- Right: Anonymous Chat AS Chris Ma -->
+            <div class="lg:col-span-5 glass-panel rounded-3xl border border-slate-800 flex flex-col h-[520px] overflow-hidden">
+              <div class="p-4 border-b border-slate-800 bg-slate-900/60">
+                <div class="text-sm font-black text-white flex items-center gap-2">
+                  <span>🎭</span>
+                  <span>Secret Chat with Your Chris Child</span>
+                </div>
+                <p class="text-[11px] text-emerald-400 mt-0.5">Your messages appear as "Your Secret Chris Ma"</p>
+              </div>
+              <div id="ma-to-child-messages" class="flex-1 overflow-y-auto p-4 space-y-3"></div>
+              <form id="ma-to-child-form" class="p-3 border-t border-slate-800 bg-slate-900/70 flex gap-2">
+                <input type="text" id="ma-to-child-input" maxlength="350" placeholder="Drop a clue or tease them anonymously..." autocomplete="off"
+                  class="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500">
+                <button type="submit" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition">
+                  <i class="fa-solid fa-paper-plane"></i>
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ========================================== -->
+      <!-- TAB 3: MY CHRIS MA (I AM THEIR CHRIS CHILD) -->
+      <!-- ========================================== -->
+      <div id="tab-content-ma" class="hidden h-full overflow-y-auto p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto">
+        <div id="ma-locked-banner" class="glass-panel rounded-3xl p-10 text-center max-w-lg mx-auto my-8 border border-slate-800">
+          <div class="text-5xl mb-3">🎭</div>
+          <h3 class="text-xl font-black text-white font-heading">Your Chris Ma is Waiting!</h3>
+          <p class="text-xs sm:text-sm text-slate-400 mt-2">Once chits are drawn, dares from your secret Chris Ma and your Detective Guess Board will appear here.</p>
+          <button onclick="switchTab('chit')" class="mt-5 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition">Back to Lobby</button>
+        </div>
+
+        <div id="ma-active-view" class="hidden space-y-6">
+          <!-- Classified Chris Ma Header -->
+          <div class="glass-panel rounded-3xl p-5 sm:p-6 border border-pink-500/30 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div class="flex items-center gap-4">
+              <div class="w-16 h-16 rounded-2xl bg-gradient-to-tr from-indigo-600 to-pink-500 flex items-center justify-center text-4xl shadow-lg border border-white/20 shrink-0">
+                🎭
+              </div>
+              <div>
+                <div class="text-[11px] font-mono uppercase tracking-wider text-pink-400 font-bold">Incoming Missions From:</div>
+                <h2 class="text-2xl sm:text-3xl font-black text-white font-heading" id="my-ma-identity-title">Your Secret Chris Ma (Classified)</h2>
+              </div>
+            </div>
+            <div id="my-current-guess-pill" class="px-4 py-2 rounded-2xl bg-slate-900/90 border border-slate-700 text-xs text-slate-300 font-mono">
+              Current Guess: <strong class="text-amber-300">Not Locked Yet</strong>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <!-- Left: Dares Inbox + Suspect Guess Board -->
+            <div class="lg:col-span-7 space-y-6">
+              <!-- Dares Assigned to Me -->
+              <div class="glass-panel rounded-3xl p-5 sm:p-6 border border-slate-800">
+                <h3 class="text-lg font-black text-white font-heading flex items-center gap-2 mb-3">
+                  <i class="fa-solid fa-fire text-pink-400"></i>
+                  My Dares From Chris Ma
+                </h3>
+                <div id="tasks-from-ma-list" class="space-y-3"></div>
+              </div>
+
+              <!-- Detective Guess Board -->
+              <div class="glass-panel rounded-3xl p-5 sm:p-6 border border-slate-800">
+                <div class="flex items-center justify-between mb-1">
+                  <h3 class="text-lg font-black text-white font-heading flex items-center gap-2">
+                    <i class="fa-solid fa-magnifying-glass text-cyan-400"></i>
+                    Guess Who Your Chris Ma Is!
+                  </h3>
+                  <span class="text-[11px] font-mono text-emerald-400">+100 XP if right!</span>
+                </div>
+                <p class="text-xs text-slate-400 mb-4">Click a player below to lock in your official guess before the Grand Reveal.</p>
+                <div id="suspect-guess-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5"></div>
+              </div>
+            </div>
+
+            <!-- Right: Anonymous Chat WITH My Chris Ma -->
+            <div class="lg:col-span-5 glass-panel rounded-3xl border border-slate-800 flex flex-col h-[520px] overflow-hidden">
+              <div class="p-4 border-b border-slate-800 bg-slate-900/60">
+                <div class="text-sm font-black text-white flex items-center gap-2">
+                  <span>💬</span>
+                  <span>Talk to Your Secret Chris Ma</span>
+                </div>
+                <p class="text-[11px] text-pink-400 mt-0.5">Interrogate them or ask for hints!</p>
+              </div>
+              <div id="child-to-ma-messages" class="flex-1 overflow-y-auto p-4 space-y-3"></div>
+              <form id="child-to-ma-form" class="p-3 border-t border-slate-800 bg-slate-900/70 flex gap-2">
+                <input type="text" id="child-to-ma-input" maxlength="350" placeholder="Ask your Chris Ma a question..." autocomplete="off"
+                  class="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500">
+                <button type="submit" class="px-4 py-2.5 rounded-xl bg-pink-600 hover:bg-pink-500 text-white text-xs font-bold transition">
+                  <i class="fa-solid fa-paper-plane"></i>
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ========================================== -->
+      <!-- TAB 4: PUBLIC LOUNGE & DARE WALL -->
+      <!-- ========================================== -->
+      <div id="tab-content-lounge" class="hidden h-full flex flex-col lg:flex-row">
+        <!-- Left: Public Room Chat -->
+        <div class="flex-1 flex flex-col h-full overflow-hidden bg-slate-950/40">
+          <div class="px-5 py-3 border-b border-slate-800/80 flex items-center justify-between bg-slate-900/50 backdrop-blur-md">
+            <div class="flex items-center gap-3">
+              <div class="w-8 h-8 rounded-xl bg-indigo-600/30 border border-indigo-500/40 flex items-center justify-center text-sm text-indigo-300 font-bold">#</div>
+              <div>
+                <h2 class="text-sm font-bold text-white leading-none">party-lounge-chat</h2>
+                <p class="text-[11px] text-slate-400 mt-0.5">Public banter, suspect theories & dare reactions</p>
+              </div>
+            </div>
+          </div>
+
+          <div id="chat-messages" class="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3"></div>
+
+          <div id="chat-typing-bar" class="px-5 py-1 text-xs text-indigo-400 italic h-6 flex items-center gap-2 opacity-0 transition-opacity">
+            <i class="fa-solid fa-keyboard text-[10px]"></i>
+            <span id="chat-typing-text">Someone is typing...</span>
+          </div>
+
+          <div class="p-3.5 border-t border-slate-800/90 bg-slate-900/70 backdrop-blur-lg">
+            <div class="flex items-center gap-2 mb-2 px-1">
+              <span class="text-[10px] text-slate-400 font-bold uppercase tracking-wider">Quick:</span>
+              <button type="button" onclick="insertChatEmoji('🎄')" class="text-base hover:scale-125 transition">🎄</button>
+              <button type="button" onclick="insertChatEmoji('🎁')" class="text-base hover:scale-125 transition">🎁</button>
+              <button type="button" onclick="insertChatEmoji('😂')" class="text-base hover:scale-125 transition">😂</button>
+              <button type="button" onclick="insertChatEmoji('🕵️')" class="text-base hover:scale-125 transition">🕵️</button>
+              <button type="button" onclick="insertChatEmoji('🔥')" class="text-base hover:scale-125 transition">🔥</button>
+              <button type="button" onclick="insertChatEmoji('❤️')" class="text-base hover:scale-125 transition">❤️</button>
+            </div>
+            <form id="chat-form" class="flex items-center gap-2">
+              <input type="text" id="chat-input" maxlength="400" autocomplete="off" placeholder="Drop a suspect theory or chat with everyone..."
+                class="flex-1 px-4 py-3 rounded-2xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 text-sm">
+              <button type="submit" class="px-5 py-3 rounded-2xl btn-glow-primary text-white text-xs font-bold shadow-lg flex items-center gap-1.5">
+                <span>Send</span>
+                <i class="fa-solid fa-paper-plane"></i>
+              </button>
+            </form>
+          </div>
+        </div>
+
+        <!-- Right: Live Dare Feed & XP Leaderboard -->
+        <div class="w-full lg:w-96 border-t lg:border-t-0 lg:border-l border-slate-800/80 bg-slate-900/40 backdrop-blur-md flex flex-col h-72 lg:h-full shrink-0 overflow-hidden">
+          <div class="flex border-b border-slate-800">
+            <button onclick="switchLoungeSide('feed')" id="lounge-side-feed-btn" class="flex-1 py-3 text-xs font-black text-white border-b-2 border-indigo-500 bg-slate-900/50">
+              ⚡ Live Dare Feed
+            </button>
+            <button onclick="switchLoungeSide('leaderboard')" id="lounge-side-lb-btn" class="flex-1 py-3 text-xs font-black text-slate-400 hover:text-white">
+              🏆 XP Leaderboard
+            </button>
+          </div>
+          <div id="public-feed-list" class="flex-1 overflow-y-auto p-3.5 space-y-2.5"></div>
+          <div id="leaderboard-list" class="hidden flex-1 overflow-y-auto p-3.5 space-y-2"></div>
+        </div>
+      </div>
+
+      <!-- ========================================== -->
+      <!-- TAB 5: GRAND REVEAL FINALE -->
+      <!-- ========================================== -->
+      <div id="tab-content-reveal" class="hidden h-full overflow-y-auto p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto space-y-6">
+        <div class="glass-panel rounded-3xl p-6 sm:p-8 border border-amber-500/40 text-center relative overflow-hidden">
+          <div class="text-5xl mb-3">🎉🎄🎁</div>
+          <h2 class="text-3xl sm:text-4xl font-black shimmer-text font-heading">THE GRAND REVEAL!</h2>
+          <p class="text-sm text-slate-300 mt-1.5">Every Secret Chris Ma & Chris Child pairing is now unmasked!</p>
+          <button id="btn-next-round" onclick="startNextRound()" class="hidden mt-5 px-6 py-3 rounded-2xl btn-glow-festive text-white text-xs font-black shadow-lg inline-flex items-center gap-2">
+            <i class="fa-solid fa-rotate-right"></i>
+            <span>Start Next Round (Keep XP & Players)</span>
+          </button>
+        </div>
+
+        <!-- Awards Row -->
+        <div id="reveal-awards-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4"></div>
+
+        <!-- Full Pairing Chain -->
+        <div class="glass-panel rounded-3xl p-5 sm:p-6 border border-slate-800">
+          <h3 class="text-xl font-black text-white font-heading mb-4 flex items-center gap-2">
+            <i class="fa-solid fa-link text-pink-400"></i>
+            The Complete Secret Chain
+          </h3>
+          <div id="reveal-chain-grid" class="grid grid-cols-1 md:grid-cols-2 gap-3.5"></div>
+        </div>
+      </div>
+
+    </main>
+  </div>
+
+  <!-- Dramatic Countdown Modal for Grand Reveal -->
+  <div id="reveal-countdown-modal" class="hidden fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-xl flex items-center justify-center p-4">
+    <div class="text-center">
+      <div class="text-xs font-mono uppercase tracking-widest text-amber-400 mb-3">Unmasking Every Secret Chris Ma...</div>
+      <div id="reveal-countdown-number" class="text-8xl font-black shimmer-text font-heading">3</div>
+    </div>
+  </div>
+
+  <script src="/js/app.js"></script>
+</body>
+</html>

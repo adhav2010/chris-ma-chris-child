@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: chris-ma-chris-child
+    runtime: docker
+    plan: free
+    healthCheckPath: /ping
+    envVars:
+      - key: PORT
+        value: 3000
+      - key: JWT_SECRET
+        generateValue: true
+      - key: IG_MODE
+        value: instagrapi
+      - key: IG_OFFICIAL_HANDLE
+        value: chri.smachrischild
+      - key: IG_PYTHON_BIN
+        value: /opt/venv/bin/python
+      - key: IG_SESSION_FILE
+        value: ./data/ig_session.json
+      - key: IG_USERNAME
+        sync: false
+      - key: IG_PASSWORD
+        sync: false

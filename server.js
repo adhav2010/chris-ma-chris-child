@@ -1,0 +1,1388 @@
+require('dotenv').config();
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const path = require('path');
+const fs = require('fs');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const cors = require('cors');
+const { v4: uuidv4 } = require('uuid');
+const {
+  normalizeInstagramHandle,
+  isValidInstagramHandle,
+  getInstagramStatus,
+  sendDareDM
+} = require('./services/instagram');
+
+const JWT_SECRET = process.env.JWT_SECRET || 'chrismaverse_secret_key_2026_festive';
+const PORT = process.env.PORT || 3000;
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: { origin: '*' }
+});
+
+app.use(cors());
+app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
+
+// Lightweight keep-alive & health check endpoints
+app.get(['/ping', '/health', '/api/ping'], (req, res) => {
+  res.status(200).json({ status: 'ok', uptime: process.uptime(), timestamp: Date.now() });
+});
+
+// Persistence setup
+const DATA_DIR = path.join(__dirname, 'data');
+const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
+
+if (!fs.existsSync(DATA_DIR)) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+// Map<roomCode, RoomObject>
+const rooms = new Map();
+
+function loadRooms() {
+  try {
+    if (fs.existsSync(ROOMS_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(ROOMS_FILE, 'utf-8'));
+      if (Array.isArray(raw)) {
+        raw.forEach((r) => {
+          if (r && r.code) rooms.set(r.code, r);
+        });
+      }
+    }
+  } catch (err) {
+    console.error('Error loading rooms:', err);
+  }
+}
+
+let saveTimer = null;
+function saveRooms(immediate = false) {
+  const persist = () => {
+    try {
+      const arr = Array.from(rooms.values());
+      const tmpFile = ROOMS_FILE + '.tmp';
+      fs.writeFileSync(tmpFile, JSON.stringify(arr, null, 2));
+      fs.renameSync(tmpFile, ROOMS_FILE);
+    } catch (err) {
+      console.error('Error saving rooms:', err);
+    }
+  };
+  if (immediate) {
+    if (saveTimer) clearTimeout(saveTimer);
+    persist();
+    return;
+  }
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(persist, 150);
+}
+
+loadRooms();
+
+// Track online sockets: Map<socketId, { roomCode, playerId }>
+const socketSessions = new Map();
+// Track playerId -> Set<socketId>
+const onlinePlayersByRoom = new Map();
+
+function getOnlinePlayerSet(roomCode) {
+  if (!onlinePlayersByRoom.has(roomCode)) {
+    onlinePlayersByRoom.set(roomCode, new Set());
+  }
+  return onlinePlayersByRoom.get(roomCode);
+}
+
+function generateRoomCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = 'XMAS-';
+  for (let i = 0; i < 4; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return rooms.has(code) ? generateRoomCode() : code;
+}
+
+function sanitizeRoomCode(raw) {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '')
+    .slice(0, 20);
+}
+
+function createToken(roomCode, player) {
+  return jwt.sign(
+    {
+      roomCode,
+      playerId: player.id,
+      name: player.name
+    },
+    JWT_SECRET,
+    { expiresIn: '30d' }
+  );
+}
+
+function getMaOf(room, childId) {
+  for (const [maId, cId] of Object.entries(room.assignments || {})) {
+    if (cId === childId) return maId;
+  }
+  return null;
+}
+
+function findPlayer(room, playerId) {
+  return room.players.find((p) => p.id === playerId) || null;
+}
+
+// Build strictly privacy-safe state for a specific player
+function buildClientState(room, viewerId) {
+  const onlineSet = getOnlinePlayerSet(room.code);
+  const viewer = findPlayer(room, viewerId);
+
+  const publicPlayers = room.players.map((p) => ({
+    id: p.id,
+    name: p.name,
+    avatar: p.avatar,
+    instagramHandle: p.instagramHandle || '',
+    isHost: p.id === room.hostId,
+    isBot: !!p.isBot,
+    online: p.isBot ? true : onlineSet.has(p.id),
+    xp: p.xp || 0,
+    daresCompleted: p.daresCompleted || 0,
+    daresAssigned: p.daresAssigned || 0,
+    hasPeeked: !!p.hasPeeked,
+    hasGuessed: !!(room.guesses && room.guesses[p.id]),
+    wishlist: p.wishlist || {
+      favoriteColor: '',
+      favoriteSnack: '',
+      hobbies: '',
+      avoid: ''
+    }
+  }));
+
+  const myChildId = room.assignments ? room.assignments[viewerId] : null;
+  const myChildPlayer = myChildId ? findPlayer(room, myChildId) : null;
+  const myMaId = room.phase !== 'lobby' ? getMaOf(room, viewerId) : null;
+
+  // Dares I assigned to my Chris Child
+  const tasksForMyChild = (room.tasks || [])
+    .filter((t) => t.maId === viewerId)
+    .map((t) => ({ ...t }));
+
+  // Dares assigned to ME by my Secret Chris Ma (strip maId!)
+  const tasksFromMyMa = (room.tasks || [])
+    .filter((t) => t.childId === viewerId)
+    .map((t) => ({
+      id: t.id,
+      childId: t.childId,
+      title: t.title,
+      dayLabel: t.dayLabel,
+      xpReward: t.xpReward,
+      status: t.status,
+      proofNote: t.proofNote || '',
+      maFeedback: t.maFeedback || '',
+      createdAt: t.createdAt,
+      updatedAt: t.updatedAt
+    }));
+
+  // Thread where viewer is the Chris Ma (keyed by myChildId)
+  const maToChildThread = myChildId && room.secretThreads && room.secretThreads[myChildId]
+    ? room.secretThreads[myChildId].map((m) => ({
+        id: m.id,
+        fromRole: m.fromRole,
+        senderLabel: m.fromRole === 'ma' ? 'You (as Chris Ma)' : (myChildPlayer ? myChildPlayer.name : 'Chris Child'),
+        text: m.text,
+        timestamp: m.timestamp
+      }))
+    : [];
+
+  // Thread where viewer is the Chris Child (keyed by viewerId) — NEVER reveal Chris Ma identity!
+  const childToMaThread = room.secretThreads && room.secretThreads[viewerId]
+    ? room.secretThreads[viewerId].map((m) => ({
+        id: m.id,
+        fromRole: m.fromRole,
+        senderLabel: m.fromRole === 'ma' ? 'Your Secret Chris Ma 🎭' : 'You',
+        text: m.text,
+        timestamp: m.timestamp
+      }))
+    : [];
+
+  let revealData = null;
+  if (room.phase === 'revealed') {
+    const chain = room.players
+      .map((ma) => {
+        const cId = room.assignments[ma.id];
+        const child = findPlayer(room, cId);
+        const childGuessId = room.guesses ? room.guesses[cId] : null;
+        const guessedPlayer = childGuessId ? findPlayer(room, childGuessId) : null;
+        const guessedRight = childGuessId === ma.id;
+        return {
+          ma: { id: ma.id, name: ma.name, avatar: ma.avatar },
+          child: child ? { id: child.id, name: child.name, avatar: child.avatar } : null,
+          childGuess: guessedPlayer ? { id: guessedPlayer.id, name: guessedPlayer.name, avatar: guessedPlayer.avatar } : null,
+          guessedRight
+        };
+      })
+      .filter((x) => x.child);
+
+    revealData = {
+      chain,
+      awards: room.awards || [],
+      revealedAt: room.revealedAt
+    };
+  }
+
+  return {
+    code: room.code,
+    name: room.name,
+    budget: room.budget || 'Fun & Thoughtful',
+    roundNumber: room.roundNumber || 1,
+    phase: room.phase,
+    hostId: room.hostId,
+    isDemoRoom: !!room.isDemoRoom,
+    me: viewer
+      ? {
+          id: viewer.id,
+          name: viewer.name,
+          avatar: viewer.avatar,
+          instagramHandle: viewer.instagramHandle || '',
+          isHost: viewer.id === room.hostId,
+          xp: viewer.xp || 0,
+          hasPeeked: !!viewer.hasPeeked,
+          wishlist: viewer.wishlist || {
+            favoriteColor: '',
+            favoriteSnack: '',
+            hobbies: '',
+            avoid: ''
+          },
+          myGuessId: room.guesses ? room.guesses[viewer.id] || null : null
+        }
+      : null,
+    myChrisChild: myChildPlayer
+      ? {
+          id: myChildPlayer.id,
+          name: myChildPlayer.name,
+          avatar: myChildPlayer.avatar,
+          instagramHandle: myChildPlayer.instagramHandle || '',
+          isBot: !!myChildPlayer.isBot,
+          wishlist: myChildPlayer.wishlist || {}
+        }
+      : null,
+    instagramStatus: getInstagramStatus(),
+    myChrisMaRevealed: room.phase === 'revealed' && myMaId ? findPlayer(room, myMaId) : null,
+    players: publicPlayers,
+    tasksForMyChild,
+    tasksFromMyMa,
+    maToChildThread,
+    childToMaThread,
+    publicFeed: (room.publicFeed || []).slice(-60),
+    chatMessages: (room.chatMessages || []).slice(-100),
+    revealData
+  };
+}
+
+function broadcastRoomState(room) {
+  for (const [sockId, session] of socketSessions.entries()) {
+    if (session.roomCode === room.code) {
+      const sock = io.sockets.sockets.get(sockId);
+      if (sock) {
+        sock.emit('room_state', buildClientState(room, session.playerId));
+      }
+    }
+  }
+}
+
+function emitToPlayer(roomCode, playerId, event, payload) {
+  for (const [sockId, session] of socketSessions.entries()) {
+    if (session.roomCode === roomCode && session.playerId === playerId) {
+      const sock = io.sockets.sockets.get(sockId);
+      if (sock) sock.emit(event, payload);
+    }
+  }
+}
+
+function pushFeedItem(room, item) {
+  if (!room.publicFeed) room.publicFeed = [];
+  const entry = {
+    id: 'feed_' + uuidv4().slice(0, 8),
+    timestamp: new Date().toISOString(),
+    reactions: {},
+    ...item
+  };
+  room.publicFeed.push(entry);
+  if (room.publicFeed.length > 100) {
+    room.publicFeed = room.publicFeed.slice(-100);
+  }
+  return entry;
+}
+
+// Bot simulation helpers for Solo / Demo mode
+const BOT_DARES = [
+  { title: 'Drop your funniest one-liner or pun in the Public Lounge!', dayLabel: 'Warmup Dare', xpReward: 50 },
+  { title: 'Wear something red, green, or sparkly in your next hangout!', dayLabel: 'Festive Fit', xpReward: 50 },
+  { title: 'Send a genuinely kind compliment to 2 people in the room!', dayLabel: 'Kindness Quest', xpReward: 50 },
+  { title: 'Humming challenge: hum a movie song without lyrics for 10 seconds!', dayLabel: 'Party Dare', xpReward: 100 },
+  { title: 'Reveal one weird food combination you actually enjoy!', dayLabel: 'Confession', xpReward: 25 }
+];
+
+const BOT_MA_REPLIES = [
+  'Hehehe 👀 I am watching closer than you think! Keep guessing!',
+  'Nice try detective 🕵️‍♂️ Not confirming or denying anything...',
+  'Complete your dare first and maybe I will drop a real clue! 🎁',
+  'Clue: We have definitely laughed at the same meme before 😂',
+  'Shhh! A good Chris Ma never reveals their secrets early 🤫🎄'
+];
+
+const BOT_CHILD_REPLIES = [
+  'WAIT WHO ARE YOU 😭 Why is this dare actually so funny',
+  'Okayyy I am doing it right now, give me my XP!! ⚡',
+  'I already have 2 suspects in mind... watch out 👀',
+  'Best Chris Ma ever!! (Unless you give me a weird dare next 😂)'
+];
+
+function triggerBotStartupActions(room) {
+  const bots = room.players.filter((p) => p.isBot);
+  if (bots.length === 0) return;
+
+  // Each bot peeks, and the bot who is Chris Ma to a human sends an opening dare + clue!
+  setTimeout(() => {
+    const currentRoom = rooms.get(room.code);
+    if (!currentRoom || currentRoom.phase !== 'playing') return;
+
+    let changed = false;
+    bots.forEach((bot) => {
+      if (!bot.hasPeeked) {
+        bot.hasPeeked = true;
+        changed = true;
+      }
+      const childId = currentRoom.assignments[bot.id];
+      const child = findPlayer(currentRoom, childId);
+      if (child && !child.isBot) {
+        const dareTemplate = BOT_DARES[Math.floor(Math.random() * BOT_DARES.length)];
+        const dare = {
+          id: 'task_' + uuidv4().slice(0, 8),
+          maId: bot.id,
+          childId: child.id,
+          title: dareTemplate.title,
+          dayLabel: dareTemplate.dayLabel,
+          xpReward: dareTemplate.xpReward,
+          status: 'pending',
+          proofNote: '',
+          maFeedback: '',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        };
+        currentRoom.tasks.push(dare);
+        bot.daresAssigned = (bot.daresAssigned || 0) + 1;
+
+        if (!currentRoom.secretThreads[child.id]) currentRoom.secretThreads[child.id] = [];
+        currentRoom.secretThreads[child.id].push({
+          id: 'smsg_' + uuidv4().slice(0, 8),
+          fromRole: 'ma',
+          text: `Ho ho ho ${child.name}! 🎄 I'm your secret Chris Ma! I just sent your first dare — complete it to earn +${dare.xpReward} XP!`,
+          timestamp: new Date().toISOString()
+        });
+
+        pushFeedItem(currentRoom, {
+          type: 'dare_assigned',
+          icon: '🎭',
+          text: `Someone's Secret Chris Ma just assigned a ${dare.xpReward} XP dare to ${child.name}!`
+        });
+        changed = true;
+      }
+
+      // Bots also lock in a random guess after a moment
+      if (!currentRoom.guesses[bot.id]) {
+        const suspects = currentRoom.players.filter((p) => p.id !== bot.id);
+        if (suspects.length > 0) {
+          currentRoom.guesses[bot.id] = suspects[Math.floor(Math.random() * suspects.length)].id;
+          changed = true;
+        }
+      }
+    });
+
+    if (changed) {
+      saveRooms();
+      broadcastRoomState(currentRoom);
+    }
+  }, 1500);
+}
+
+// ==========================================
+// REST API ENDPOINTS
+// ==========================================
+
+app.get('/api/instagram/status', (req, res) => {
+  res.json(getInstagramStatus());
+});
+
+app.post('/api/rooms/create', (req, res) => {
+  const { roomName, roomCode, budget, playerName, avatar, pin, instagramHandle } = req.body || {};
+
+  if (!playerName || !playerName.trim()) {
+    return res.status(400).json({ error: 'Your display name is required.' });
+  }
+  const cleanIg = normalizeInstagramHandle(instagramHandle);
+  if (!isValidInstagramHandle(cleanIg)) {
+    return res.status(400).json({ error: 'Please enter a valid Instagram username (so your Chris Ma can DM you dares!).' });
+  }
+  if (!pin || String(pin).trim().length < 4) {
+    return res.status(400).json({ error: 'Please choose a 4-digit secret PIN (min 4 chars) to protect your chit.' });
+  }
+
+  let code = sanitizeRoomCode(roomCode);
+  if (!code) code = generateRoomCode();
+
+  if (rooms.has(code)) {
+    return res.status(400).json({ error: `Room code "${code}" already exists. Join it or pick a new code.` });
+  }
+
+  const hostPlayer = {
+    id: 'plr_' + uuidv4().slice(0, 8),
+    name: playerName.trim().slice(0, 24),
+    avatar: avatar || '🎅',
+    instagramHandle: cleanIg,
+    pinHash: bcrypt.hashSync(String(pin).trim(), 8),
+    isBot: false,
+    xp: 50,
+    daresCompleted: 0,
+    daresAssigned: 0,
+    hasPeeked: false,
+    wishlist: {
+      favoriteColor: '',
+      favoriteSnack: '',
+      hobbies: '',
+      avoid: ''
+    },
+    joinedAt: new Date().toISOString()
+  };
+
+  const room = {
+    code,
+    name: (roomName && roomName.trim()) ? roomName.trim().slice(0, 48) : `${hostPlayer.name}'s Chris Ma Party`,
+    budget: (budget && budget.trim()) ? budget.trim().slice(0, 40) : '₹200 / Sweet Surprise',
+    hostId: hostPlayer.id,
+    phase: 'lobby', // 'lobby' | 'playing' | 'revealed'
+    roundNumber: 1,
+    isDemoRoom: false,
+    players: [hostPlayer],
+    assignments: {},
+    tasks: [],
+    secretThreads: {},
+    guesses: {},
+    publicFeed: [
+      {
+        id: 'feed_' + uuidv4().slice(0, 8),
+        type: 'system',
+        icon: '🎄',
+        text: `${hostPlayer.avatar} ${hostPlayer.name} opened the Chris Ma — Chris Child room!`,
+        timestamp: new Date().toISOString(),
+        reactions: {}
+      }
+    ],
+    chatMessages: [],
+    awards: [],
+    createdAt: new Date().toISOString()
+  };
+
+  rooms.set(code, room);
+  saveRooms(true);
+
+  const token = createToken(code, hostPlayer);
+  res.json({
+    token,
+    roomCode: code,
+    state: buildClientState(room, hostPlayer.id)
+  });
+});
+
+app.post('/api/rooms/join', (req, res) => {
+  const { roomCode, playerName, avatar, pin, instagramHandle } = req.body || {};
+  const code = sanitizeRoomCode(roomCode);
+
+  if (!code) return res.status(400).json({ error: 'Room code is required.' });
+  const room = rooms.get(code);
+  if (!room) return res.status(404).json({ error: `Room "${code}" not found. Check the code or create a new room.` });
+
+  if (!playerName || !playerName.trim()) {
+    return res.status(400).json({ error: 'Your display name is required.' });
+  }
+  if (!pin || String(pin).trim().length < 4) {
+    return res.status(400).json({ error: 'A 4-digit secret PIN (min 4 chars) is required.' });
+  }
+
+  const cleanName = playerName.trim().slice(0, 24);
+  const cleanIg = normalizeInstagramHandle(instagramHandle);
+  const existing = room.players.find((p) => !p.isBot && p.name.toLowerCase() === cleanName.toLowerCase());
+
+  if (existing) {
+    const valid = bcrypt.compareSync(String(pin).trim(), existing.pinHash);
+    if (!valid) {
+      return res.status(401).json({ error: `Name "${existing.name}" is already taken in this room. Enter your matching PIN to sign back in, or pick a different name.` });
+    }
+    if (avatar) existing.avatar = avatar;
+    if (isValidInstagramHandle(cleanIg)) existing.instagramHandle = cleanIg;
+    saveRooms();
+    const token = createToken(code, existing);
+    return res.json({
+      token,
+      roomCode: code,
+      state: buildClientState(room, existing.id)
+    });
+  }
+
+  if (!isValidInstagramHandle(cleanIg)) {
+    return res.status(400).json({ error: 'Please enter a valid Instagram username (so your Chris Ma can DM you dares!).' });
+  }
+
+  if (room.phase !== 'lobby') {
+    return res.status(400).json({ error: 'Chits have already been drawn for this round! Ask the host to reset or wait for the next round.' });
+  }
+
+  if (room.players.length >= 40) {
+    return res.status(400).json({ error: 'Room is full (max 40 players).' });
+  }
+
+  const newPlayer = {
+    id: 'plr_' + uuidv4().slice(0, 8),
+    name: cleanName,
+    avatar: avatar || '🧝',
+    instagramHandle: cleanIg,
+    pinHash: bcrypt.hashSync(String(pin).trim(), 8),
+    isBot: false,
+    xp: 50,
+    daresCompleted: 0,
+    daresAssigned: 0,
+    hasPeeked: false,
+    wishlist: {
+      favoriteColor: '',
+      favoriteSnack: '',
+      hobbies: '',
+      avoid: ''
+    },
+    joinedAt: new Date().toISOString()
+  };
+
+  room.players.push(newPlayer);
+  pushFeedItem(room, {
+    type: 'join',
+    icon: '✨',
+    text: `${newPlayer.avatar} ${newPlayer.name} (@${newPlayer.instagramHandle}) joined the party!`
+  });
+  saveRooms(true);
+  broadcastRoomState(room);
+
+  const token = createToken(code, newPlayer);
+  res.json({
+    token,
+    roomCode: code,
+    state: buildClientState(room, newPlayer.id)
+  });
+});
+
+app.post('/api/rooms/demo', (req, res) => {
+  const { playerName, avatar, instagramHandle } = req.body || {};
+  const cleanName = (playerName && playerName.trim()) ? playerName.trim().slice(0, 24) : 'Aadhav';
+  const cleanIg = normalizeInstagramHandle(instagramHandle);
+  const resolvedIg = isValidInstagramHandle(cleanIg) ? cleanIg : `${cleanName.toLowerCase().replace(/[^a-z0-9._]/g, '') || 'player'}.demo`;
+  const code = generateRoomCode();
+
+  const hostPlayer = {
+    id: 'plr_' + uuidv4().slice(0, 8),
+    name: cleanName,
+    avatar: avatar || '🚀',
+    instagramHandle: resolvedIg,
+    pinHash: bcrypt.hashSync('1234', 8),
+    isBot: false,
+    xp: 50,
+    daresCompleted: 0,
+    daresAssigned: 0,
+    hasPeeked: false,
+    wishlist: {
+      favoriteColor: 'Indigo & Neon',
+      favoriteSnack: 'Dark Chocolate',
+      hobbies: 'Gaming & Coding',
+      avoid: 'Nothing!'
+    },
+    joinedAt: new Date().toISOString()
+  };
+
+  const botConfigs = [
+    { name: 'Samira', avatar: '🐼', ig: 'samira.demo', color: 'Lavender', snack: 'KitKat', hobbies: 'Music & Sketching' },
+    { name: 'Rohan', avatar: '🦊', ig: 'rohan.demo', color: 'Crimson Red', snack: 'Spicy Chips', hobbies: 'Cricket & Memes' },
+    { name: 'Maya', avatar: '🦄', ig: 'maya.demo', color: 'Mint Green', snack: 'Ferrero Rocher', hobbies: 'Photography' },
+    { name: 'Kabir', avatar: '🦁', ig: 'kabir.demo', color: 'Gold', snack: 'Oreo Shake', hobbies: 'Chess & Movies' }
+  ];
+
+  const bots = botConfigs.map((b) => ({
+    id: 'bot_' + uuidv4().slice(0, 8),
+    name: b.name,
+    avatar: b.avatar,
+    instagramHandle: b.ig,
+    pinHash: '',
+    isBot: true,
+    xp: 50,
+    daresCompleted: 0,
+    daresAssigned: 0,
+    hasPeeked: false,
+    wishlist: {
+      favoriteColor: b.color,
+      favoriteSnack: b.snack,
+      hobbies: b.hobbies,
+      avoid: 'Spoilers!'
+    },
+    joinedAt: new Date().toISOString()
+  }));
+
+  const room = {
+    code,
+    name: 'ClassVerse Festive Demo',
+    budget: '₹200 / Fun Surprise',
+    hostId: hostPlayer.id,
+    phase: 'lobby',
+    roundNumber: 1,
+    isDemoRoom: true,
+    players: [hostPlayer, ...bots],
+    assignments: {},
+    tasks: [],
+    secretThreads: {},
+    guesses: {},
+    publicFeed: [
+      {
+        id: 'feed_' + uuidv4().slice(0, 8),
+        type: 'system',
+        icon: '🎄',
+        text: `Demo room created with 4 AI classmates! Click "Draw Chits & Start Game" to test everything!`,
+        timestamp: new Date().toISOString(),
+        reactions: {}
+      }
+    ],
+    chatMessages: [
+      {
+        id: 'msg_' + uuidv4().slice(0, 8),
+        senderId: bots[0].id,
+        senderName: bots[0].name,
+        senderAvatar: bots[0].avatar,
+        text: 'Hype!! Ready to draw chits for Chris Ma Chris Child 🎄🎁',
+        timestamp: new Date().toISOString()
+      }
+    ],
+    awards: [],
+    createdAt: new Date().toISOString()
+  };
+
+  rooms.set(code, room);
+  saveRooms(true);
+
+  const token = createToken(code, hostPlayer);
+  res.json({
+    token,
+    roomCode: code,
+    state: buildClientState(room, hostPlayer.id)
+  });
+});
+
+app.get('/api/rooms/me', (req, res) => {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Missing token' });
+  }
+  try {
+    const decoded = jwt.verify(auth.split(' ')[1], JWT_SECRET);
+    const room = rooms.get(decoded.roomCode);
+    if (!room) return res.status(404).json({ error: 'Room no longer exists' });
+    const player = findPlayer(room, decoded.playerId);
+    if (!player) return res.status(404).json({ error: 'Player no longer in room' });
+    res.json({ state: buildClientState(room, player.id) });
+  } catch (err) {
+    res.status(401).json({ error: 'Session expired' });
+  }
+});
+
+// ==========================================
+// SOCKET.IO REAL-TIME ENGINE
+// ==========================================
+
+io.use((socket, next) => {
+  const token = socket.handshake.auth && socket.handshake.auth.token;
+  if (!token) return next(new Error('Unauthorized'));
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const room = rooms.get(decoded.roomCode);
+    if (!room) return next(new Error('Room not found'));
+    const player = findPlayer(room, decoded.playerId);
+    if (!player) return next(new Error('Player not found'));
+    socket.roomCode = room.code;
+    socket.playerId = player.id;
+    next();
+  } catch (err) {
+    next(new Error('Invalid token'));
+  }
+});
+
+io.on('connection', (socket) => {
+  const room = rooms.get(socket.roomCode);
+  if (!room) {
+    socket.disconnect();
+    return;
+  }
+
+  socket.join(room.code);
+  socketSessions.set(socket.id, { roomCode: room.code, playerId: socket.playerId });
+  getOnlinePlayerSet(room.code).add(socket.playerId);
+
+  broadcastRoomState(room);
+
+  // Update wishlist / gift hints & Instagram handle
+  socket.on('update_wishlist', (wishlist) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r) return;
+    const p = findPlayer(r, socket.playerId);
+    if (!p) return;
+
+    if (wishlist && wishlist.instagramHandle !== undefined) {
+      const cleanIg = normalizeInstagramHandle(wishlist.instagramHandle);
+      if (cleanIg && !isValidInstagramHandle(cleanIg)) {
+        return socket.emit('toast', { type: 'error', message: 'Invalid Instagram username format.' });
+      }
+      if (cleanIg) p.instagramHandle = cleanIg;
+    }
+
+    p.wishlist = {
+      favoriteColor: String(wishlist?.favoriteColor || '').trim().slice(0, 60),
+      favoriteSnack: String(wishlist?.favoriteSnack || '').trim().slice(0, 60),
+      hobbies: String(wishlist?.hobbies || '').trim().slice(0, 100),
+      avoid: String(wishlist?.avoid || '').trim().slice(0, 80)
+    };
+    saveRooms();
+    broadcastRoomState(r);
+    socket.emit('toast', { type: 'success', message: 'Profile & gift hints updated! Your Chris Ma will see them.' });
+  });
+
+  // Add a Demo Bot in lobby (Host only)
+  socket.on('add_bot', () => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.hostId !== socket.playerId || r.phase !== 'lobby') return;
+    if (r.players.length >= 40) return;
+
+    const botPool = [
+      { name: 'Samira', avatar: '🐼', ig: 'samira.demo', color: 'Lavender', snack: 'KitKat', hobbies: 'Music' },
+      { name: 'Rohan', avatar: '🦊', ig: 'rohan.demo', color: 'Red', snack: 'Spicy Chips', hobbies: 'Cricket' },
+      { name: 'Maya', avatar: '🦄', ig: 'maya.demo', color: 'Mint', snack: 'Chocolate', hobbies: 'Art' },
+      { name: 'Kabir', avatar: '🦁', ig: 'kabir.demo', color: 'Gold', snack: 'Oreo Shake', hobbies: 'Chess' },
+      { name: 'Zoya', avatar: '⛄', ig: 'zoya.demo', color: 'Sky Blue', snack: 'Brownies', hobbies: 'Books' },
+      { name: 'Arjun', avatar: '🦌', ig: 'arjun.demo', color: 'Emerald', snack: 'Cold Coffee', hobbies: 'Gaming' }
+    ];
+    const usedNames = new Set(r.players.map((p) => p.name.toLowerCase()));
+    const pick = botPool.find((b) => !usedNames.has(b.name.toLowerCase())) || {
+      name: `Elf-${r.players.length + 1}`,
+      avatar: '🧝',
+      ig: `elf${r.players.length + 1}.demo`,
+      color: 'Festive Gold',
+      snack: 'Candy Cane',
+      hobbies: 'Party Games'
+    };
+
+    const bot = {
+      id: 'bot_' + uuidv4().slice(0, 8),
+      name: pick.name,
+      avatar: pick.avatar,
+      instagramHandle: pick.ig,
+      pinHash: '',
+      isBot: true,
+      xp: 50,
+      daresCompleted: 0,
+      daresAssigned: 0,
+      hasPeeked: false,
+      wishlist: {
+        favoriteColor: pick.color,
+        favoriteSnack: pick.snack,
+        hobbies: pick.hobbies,
+        avoid: 'Nothing!'
+      },
+      joinedAt: new Date().toISOString()
+    };
+
+    r.players.push(bot);
+    pushFeedItem(r, {
+      type: 'join',
+      icon: '🤖',
+      text: `${bot.avatar} ${bot.name} (AI Player) joined the lobby!`
+    });
+    saveRooms();
+    broadcastRoomState(r);
+  });
+
+  // Remove player from lobby (Host only)
+  socket.on('remove_player', ({ targetId }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.hostId !== socket.playerId || r.phase !== 'lobby') return;
+    if (targetId === r.hostId) return;
+
+    r.players = r.players.filter((p) => p.id !== targetId);
+    saveRooms();
+    broadcastRoomState(r);
+  });
+
+  // Draw Chits & Start Game (Host only)
+  socket.on('draw_chits', () => {
+    const r = rooms.get(socket.roomCode);
+    if (!r) return;
+    if (r.hostId !== socket.playerId) {
+      return socket.emit('toast', { type: 'error', message: 'Only the room host can draw chits!' });
+    }
+    if (r.phase !== 'lobby') return;
+    if (r.players.length < 3) {
+      return socket.emit('toast', { type: 'error', message: 'Need at least 3 players to draw chits! Invite friends or add AI players.' });
+    }
+
+    // Fisher-Yates shuffle -> Single Hamiltonian Cycle derangement
+    // Ensures NO ONE gets themselves and NO 2-person mutual loops!
+    const shuffled = [...r.players];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+
+    const assignments = {};
+    for (let i = 0; i < shuffled.length; i++) {
+      const ma = shuffled[i];
+      const child = shuffled[(i + 1) % shuffled.length];
+      assignments[ma.id] = child.id;
+    }
+
+    r.assignments = assignments;
+    r.phase = 'playing';
+    r.tasks = [];
+    r.secretThreads = {};
+    r.guesses = {};
+    r.awards = [];
+    r.players.forEach((p) => {
+      p.hasPeeked = false;
+    });
+
+    pushFeedItem(r, {
+      type: 'draw',
+      icon: '✉️',
+      text: `Chits have been drawn for Round #${r.roundNumber}! Everyone has a secret Chris Child & a secret Chris Ma!`
+    });
+
+    saveRooms(true);
+    broadcastRoomState(r);
+    io.to(r.code).emit('chits_drawn_event', { roundNumber: r.roundNumber });
+    triggerBotStartupActions(r);
+  });
+
+  // Mark chit as peeked
+  socket.on('mark_peeked', () => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+    const p = findPlayer(r, socket.playerId);
+    if (!p) return;
+    if (!p.hasPeeked) {
+      p.hasPeeked = true;
+      p.xp = (p.xp || 0) + 15;
+      saveRooms();
+      broadcastRoomState(r);
+    }
+  });
+
+  async function dispatchDareInstagramDM(roomObj, childPlayer, dareObj, notifyMaId) {
+    dareObj.igStatus = 'sending';
+    dareObj.igTargetHandle = childPlayer.instagramHandle || '';
+    dareObj.igDetail = 'Sending Instagram DM from @' + getInstagramStatus().officialHandle + '...';
+    saveRooms();
+    broadcastRoomState(roomObj);
+
+    const result = await sendDareDM({
+      roomName: roomObj.name,
+      roomCode: roomObj.code,
+      childName: childPlayer.name,
+      childHandle: childPlayer.instagramHandle,
+      isBot: !!childPlayer.isBot,
+      dareTitle: dareObj.title,
+      dayLabel: dareObj.dayLabel,
+      xpReward: dareObj.xpReward
+    });
+
+    const latestRoom = rooms.get(roomObj.code);
+    if (!latestRoom) return;
+    const targetDare = (latestRoom.tasks || []).find((t) => t.id === dareObj.id);
+    if (!targetDare) return;
+
+    targetDare.igStatus = result.status;
+    targetDare.igDetail = result.detail;
+    targetDare.igTargetHandle = childPlayer.instagramHandle || '';
+    saveRooms();
+    broadcastRoomState(latestRoom);
+
+    if (notifyMaId) {
+      if (result.status === 'sent') {
+        emitToPlayer(latestRoom.code, notifyMaId, 'toast', {
+          type: 'success',
+          message: `Instagram DM sent from @${getInstagramStatus().officialHandle} to @${childPlayer.instagramHandle}!`
+        });
+      } else if (result.status === 'failed') {
+        emitToPlayer(latestRoom.code, notifyMaId, 'toast', {
+          type: 'error',
+          message: `IG DM failed for @${childPlayer.instagramHandle}: ${result.detail}`
+        });
+      }
+    }
+  }
+
+  // Chris Ma assigns a Secret Dare to their Chris Child
+  socket.on('assign_dare', ({ title, dayLabel, xpReward }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+
+    const ma = findPlayer(r, socket.playerId);
+    const childId = r.assignments[socket.playerId];
+    const child = findPlayer(r, childId);
+    if (!ma || !child) return;
+
+    const cleanTitle = String(title || '').trim().slice(0, 180);
+    if (!cleanTitle) {
+      return socket.emit('toast', { type: 'error', message: 'Please write a dare or pick one from the roulette!' });
+    }
+
+    const allowedXP = [25, 50, 100].includes(Number(xpReward)) ? Number(xpReward) : 50;
+    const dare = {
+      id: 'task_' + uuidv4().slice(0, 8),
+      maId: ma.id,
+      childId: child.id,
+      title: cleanTitle,
+      dayLabel: String(dayLabel || 'Secret Dare').trim().slice(0, 24) || 'Secret Dare',
+      xpReward: allowedXP,
+      status: 'pending',
+      proofNote: '',
+      maFeedback: '',
+      igStatus: 'sending',
+      igTargetHandle: child.instagramHandle || '',
+      igDetail: '',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    r.tasks.push(dare);
+    ma.daresAssigned = (ma.daresAssigned || 0) + 1;
+    ma.xp = (ma.xp || 0) + 10;
+
+    pushFeedItem(r, {
+      type: 'dare_assigned',
+      icon: '🎭',
+      text: `Someone's Secret Chris Ma just sent a ${allowedXP} XP dare to ${child.name}!`
+    });
+
+    saveRooms();
+    broadcastRoomState(r);
+    emitToPlayer(r.code, child.id, 'secret_ping', {
+      title: 'New Dare from Your Chris Ma! 🎭',
+      body: cleanTitle
+    });
+
+    // Dispatch Instagram DM from our official Chris Ma Chris Child account
+    dispatchDareInstagramDM(r, child, dare, ma.id);
+
+    // If Chris Child is a demo bot, bot completes it after 2.5s!
+    if (child.isBot) {
+      setTimeout(() => {
+        const cur = rooms.get(r.code);
+        if (!cur || cur.phase !== 'playing') return;
+        const t = cur.tasks.find((x) => x.id === dare.id);
+        if (!t || t.status !== 'pending') return;
+        t.status = 'submitted';
+        t.proofNote = `Done!! ${child.avatar} Check me out, Chris Ma!`;
+        t.updatedAt = new Date().toISOString();
+        pushFeedItem(cur, {
+          type: 'dare_submitted',
+          icon: '⚡',
+          text: `${child.avatar} ${child.name} completed a dare from their Chris Ma!`
+        });
+        saveRooms();
+        broadcastRoomState(cur);
+      }, 2500);
+    }
+  });
+
+  // Retry Instagram DM delivery for an assigned dare
+  socket.on('retry_ig_dm', ({ taskId }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+    const task = r.tasks.find((t) => t.id === taskId && t.maId === socket.playerId);
+    if (!task) return;
+    const child = findPlayer(r, task.childId);
+    if (!child) return;
+    dispatchDareInstagramDM(r, child, task, socket.playerId);
+  });
+
+  // Chris Child submits dare completion
+  socket.on('submit_dare', ({ taskId, proofNote }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+    const task = r.tasks.find((t) => t.id === taskId && t.childId === socket.playerId);
+    if (!task) return;
+
+    const child = findPlayer(r, socket.playerId);
+    task.status = 'submitted';
+    task.proofNote = String(proofNote || 'Completed! 🎉').trim().slice(0, 180);
+    task.updatedAt = new Date().toISOString();
+
+    pushFeedItem(r, {
+      type: 'dare_submitted',
+      icon: '⚡',
+      text: `${child.avatar} ${child.name} says they completed their "${task.dayLabel}" dare!`
+    });
+
+    saveRooms();
+    broadcastRoomState(r);
+    emitToPlayer(r.code, task.maId, 'secret_ping', {
+      title: `${child.name} submitted their dare! ✅`,
+      body: task.proofNote
+    });
+
+    // Auto-approve if Chris Ma is a demo bot
+    const ma = findPlayer(r, task.maId);
+    if (ma && ma.isBot) {
+      setTimeout(() => {
+        const cur = rooms.get(r.code);
+        if (!cur || cur.phase !== 'playing') return;
+        const t = cur.tasks.find((x) => x.id === task.id);
+        const c = findPlayer(cur, task.childId);
+        if (!t || t.status !== 'submitted' || !c) return;
+        t.status = 'approved';
+        t.maFeedback = 'Nailed it!! Certified legendary Chris Child 🌟';
+        t.updatedAt = new Date().toISOString();
+        c.daresCompleted = (c.daresCompleted || 0) + 1;
+        c.xp = (c.xp || 0) + t.xpReward;
+        pushFeedItem(cur, {
+          type: 'dare_approved',
+          icon: '🏆',
+          text: `${c.avatar} ${c.name}'s Chris Ma approved their dare (+${t.xpReward} XP)!`
+        });
+        saveRooms();
+        broadcastRoomState(cur);
+        emitToPlayer(cur.code, c.id, 'secret_ping', {
+          title: `Dare Approved! +${t.xpReward} XP 🏆`,
+          body: t.maFeedback
+        });
+      }, 1800);
+    }
+  });
+
+  // Chris Ma approves or sends back a dare
+  socket.on('review_dare', ({ taskId, decision, feedback }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+    const task = r.tasks.find((t) => t.id === taskId && t.maId === socket.playerId);
+    if (!task) return;
+
+    const child = findPlayer(r, task.childId);
+    const ma = findPlayer(r, task.maId);
+    if (!child || !ma) return;
+
+    if (decision === 'approve' && task.status !== 'approved') {
+      task.status = 'approved';
+      task.maFeedback = String(feedback || 'Awesome job! 🎉').trim().slice(0, 140);
+      task.updatedAt = new Date().toISOString();
+      child.daresCompleted = (child.daresCompleted || 0) + 1;
+      child.xp = (child.xp || 0) + task.xpReward;
+      ma.xp = (ma.xp || 0) + 15;
+
+      pushFeedItem(r, {
+        type: 'dare_approved',
+        icon: '🏆',
+        text: `${child.avatar} ${child.name}'s Chris Ma approved their dare (+${task.xpReward} XP)!`
+      });
+
+      emitToPlayer(r.code, child.id, 'secret_ping', {
+        title: `Dare Approved! +${task.xpReward} XP 🏆`,
+        body: task.maFeedback
+      });
+    } else if (decision === 'retry') {
+      task.status = 'pending';
+      task.maFeedback = String(feedback || 'Nice try 😄 Do it properly for the XP!').trim().slice(0, 140);
+      task.updatedAt = new Date().toISOString();
+
+      emitToPlayer(r.code, child.id, 'secret_ping', {
+        title: 'Your Chris Ma wants another try! 😄',
+        body: task.maFeedback
+      });
+    }
+
+    saveRooms();
+    broadcastRoomState(r);
+  });
+
+  // Anonymous 2-way Secret Messaging (Ma <-> Child)
+  socket.on('send_secret_msg', ({ channel, text }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase === 'lobby') return;
+    const cleanText = String(text || '').trim().slice(0, 350);
+    if (!cleanText) return;
+
+    const sender = findPlayer(r, socket.playerId);
+    if (!sender) return;
+
+    if (channel === 'to_child') {
+      const childId = r.assignments[socket.playerId];
+      const child = findPlayer(r, childId);
+      if (!child) return;
+
+      if (!r.secretThreads[childId]) r.secretThreads[childId] = [];
+      r.secretThreads[childId].push({
+        id: 'smsg_' + uuidv4().slice(0, 8),
+        fromRole: 'ma',
+        text: cleanText,
+        timestamp: new Date().toISOString()
+      });
+
+      saveRooms();
+      broadcastRoomState(r);
+      emitToPlayer(r.code, childId, 'secret_ping', {
+        title: 'Whisper from Your Secret Chris Ma 🎭',
+        body: cleanText
+      });
+
+      if (child.isBot) {
+        setTimeout(() => {
+          const cur = rooms.get(r.code);
+          if (!cur) return;
+          cur.secretThreads[childId].push({
+            id: 'smsg_' + uuidv4().slice(0, 8),
+            fromRole: 'child',
+            text: BOT_CHILD_REPLIES[Math.floor(Math.random() * BOT_CHILD_REPLIES.length)],
+            timestamp: new Date().toISOString()
+          });
+          saveRooms();
+          broadcastRoomState(cur);
+        }, 1400);
+      }
+    } else if (channel === 'to_ma') {
+      const maId = getMaOf(r, socket.playerId);
+      const ma = findPlayer(r, maId);
+      if (!ma) return;
+
+      if (!r.secretThreads[socket.playerId]) r.secretThreads[socket.playerId] = [];
+      r.secretThreads[socket.playerId].push({
+        id: 'smsg_' + uuidv4().slice(0, 8),
+        fromRole: 'child',
+        text: cleanText,
+        timestamp: new Date().toISOString()
+      });
+
+      saveRooms();
+      broadcastRoomState(r);
+      emitToPlayer(r.code, maId, 'secret_ping', {
+        title: `Message from Your Chris Child (${sender.name}) 🎁`,
+        body: cleanText
+      });
+
+      if (ma.isBot) {
+        setTimeout(() => {
+          const cur = rooms.get(r.code);
+          if (!cur) return;
+          cur.secretThreads[socket.playerId].push({
+            id: 'smsg_' + uuidv4().slice(0, 8),
+            fromRole: 'ma',
+            text: BOT_MA_REPLIES[Math.floor(Math.random() * BOT_MA_REPLIES.length)],
+            timestamp: new Date().toISOString()
+          });
+          saveRooms();
+          broadcastRoomState(cur);
+        }, 1400);
+      }
+    }
+  });
+
+  // Lock in Chris Ma Suspect Guess
+  socket.on('lock_guess', ({ suspectId }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+    if (suspectId === socket.playerId) return;
+    const suspect = findPlayer(r, suspectId);
+    if (!suspect) return;
+
+    r.guesses[socket.playerId] = suspectId;
+    saveRooms();
+    broadcastRoomState(r);
+    socket.emit('toast', { type: 'success', message: `Locked guess: You think ${suspect.name} is your Chris Ma! 🕵️` });
+  });
+
+  // Public Lounge Chat
+  socket.on('send_chat', ({ text }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r) return;
+    const sender = findPlayer(r, socket.playerId);
+    if (!sender) return;
+
+    const clean = String(text || '').trim().slice(0, 400);
+    if (!clean) return;
+
+    const msg = {
+      id: 'msg_' + uuidv4().slice(0, 8),
+      senderId: sender.id,
+      senderName: sender.name,
+      senderAvatar: sender.avatar,
+      text: clean,
+      timestamp: new Date().toISOString()
+    };
+
+    r.chatMessages.push(msg);
+    if (r.chatMessages.length > 100) r.chatMessages = r.chatMessages.slice(-100);
+    saveRooms();
+    io.to(r.code).emit('chat_message', msg);
+  });
+
+  socket.on('typing', ({ isTyping }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r) return;
+    const sender = findPlayer(r, socket.playerId);
+    if (!sender) return;
+    socket.to(r.code).emit('user_typing', {
+      playerId: sender.id,
+      name: sender.name,
+      isTyping: !!isTyping
+    });
+  });
+
+  // React to Public Feed Item
+  socket.on('react_feed', ({ feedId, emoji }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r) return;
+    const allowed = ['🔥', '😂', '👏', '❤️'];
+    if (!allowed.includes(emoji)) return;
+
+    const item = (r.publicFeed || []).find((f) => f.id === feedId);
+    if (!item) return;
+    if (!item.reactions) item.reactions = {};
+    if (!Array.isArray(item.reactions[emoji])) item.reactions[emoji] = [];
+
+    const idx = item.reactions[emoji].indexOf(socket.playerId);
+    if (idx === -1) item.reactions[emoji].push(socket.playerId);
+    else item.reactions[emoji].splice(idx, 1);
+
+    saveRooms();
+    broadcastRoomState(r);
+  });
+
+  // Host triggers Grand Reveal!
+  socket.on('trigger_reveal', () => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+    if (r.hostId !== socket.playerId) {
+      return socket.emit('toast', { type: 'error', message: 'Only the host can trigger the Grand Reveal!' });
+    }
+
+    // Award +100 XP for correct Chris Ma guesses
+    const detectives = [];
+    r.players.forEach((p) => {
+      const actualMaId = getMaOf(r, p.id);
+      if (r.guesses && r.guesses[p.id] === actualMaId) {
+        p.xp = (p.xp || 0) + 100;
+        detectives.push(p);
+      }
+    });
+
+    // Compute awards
+    const sortedByXP = [...r.players].sort((a, b) => (b.xp || 0) - (a.xp || 0));
+    const topChild = [...r.players].sort((a, b) => (b.daresCompleted || 0) - (a.daresCompleted || 0))[0];
+    const topMa = [...r.players].sort((a, b) => (b.daresAssigned || 0) - (a.daresAssigned || 0))[0];
+
+    const awards = [];
+    if (sortedByXP[0]) {
+      awards.push({
+        badge: '👑 MVP Champion',
+        winner: `${sortedByXP[0].avatar} ${sortedByXP[0].name}`,
+        detail: `${sortedByXP[0].xp} Total XP`
+      });
+    }
+    if (topChild && topChild.daresCompleted > 0) {
+      awards.push({
+        badge: '🌟 Best Chris Child',
+        winner: `${topChild.avatar} ${topChild.name}`,
+        detail: `${topChild.daresCompleted} Dares Completed`
+      });
+    }
+    if (topMa && topMa.daresAssigned > 0) {
+      awards.push({
+        badge: '🎭 Most Mischievous Chris Ma',
+        winner: `${topMa.avatar} ${topMa.name}`,
+        detail: `${topMa.daresAssigned} Dares Assigned`
+      });
+    }
+    if (detectives.length > 0) {
+      awards.push({
+        badge: '🕵️ Master Detective',
+        winner: detectives.map((d) => `${d.avatar} ${d.name}`).join(', '),
+        detail: 'Guessed their Chris Ma! (+100 XP)'
+      });
+    }
+
+    r.awards = awards;
+    r.phase = 'revealed';
+    r.revealedAt = new Date().toISOString();
+
+    pushFeedItem(r, {
+      type: 'reveal',
+      icon: '🎉',
+      text: `THE GRAND REVEAL IS LIVE! All Secret Chris Ma & Chris Child pairs are now unmasked!`
+    });
+
+    saveRooms(true);
+    broadcastRoomState(r);
+    io.to(r.code).emit('grand_reveal_event', { roundNumber: r.roundNumber });
+  });
+
+  // Host starts next round keeping same room & XP
+  socket.on('next_round', () => {
+    const r = rooms.get(socket.roomCode);
+    if (!r) return;
+    if (r.hostId !== socket.playerId) return;
+
+    r.phase = 'lobby';
+    r.roundNumber = (r.roundNumber || 1) + 1;
+    r.assignments = {};
+    r.tasks = [];
+    r.secretThreads = {};
+    r.guesses = {};
+    r.awards = [];
+    r.players.forEach((p) => {
+      p.hasPeeked = false;
+    });
+
+    pushFeedItem(r, {
+      type: 'system',
+      icon: '🔄',
+      text: `Round #${r.roundNumber} Lobby opened! Waiting for the host to draw fresh chits.`
+    });
+
+    saveRooms(true);
+    broadcastRoomState(r);
+  });
+
+  socket.on('disconnect', () => {
+    const session = socketSessions.get(socket.id);
+    socketSessions.delete(socket.id);
+    if (!session) return;
+
+    // Check if player still has another open tab in the same room
+    let stillOnline = false;
+    for (const s of socketSessions.values()) {
+      if (s.roomCode === session.roomCode && s.playerId === session.playerId) {
+        stillOnline = true;
+        break;
+      }
+    }
+
+    if (!stillOnline) {
+      getOnlinePlayerSet(session.roomCode).delete(session.playerId);
+      const r = rooms.get(session.roomCode);
+      if (r) broadcastRoomState(r);
+    }
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`🎄 ChrisMaVerse (Chris Ma Chris Child) running on http://localhost:${PORT}`);
+});
