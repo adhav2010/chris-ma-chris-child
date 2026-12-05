@@ -31,7 +31,13 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // Lightweight keep-alive & health check endpoints
 app.get(['/ping', '/health', '/api/ping'], (req, res) => {
-  res.status(200).json({ status: 'ok', uptime: process.uptime(), timestamp: Date.now() });
+  res.status(200).json({
+    status: 'ok',
+    uptime: process.uptime(),
+    timestamp: Date.now(),
+    dbConfigured: Boolean(pgPool),
+    dbHealthy: Boolean(pgPool && dbHealthy)
+  });
 });
 
 // Persistence setup (PostgreSQL when DATABASE_URL is set, plus local JSON fallback)
@@ -42,39 +48,43 @@ if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-const pgPool = process.env.DATABASE_URL
+const databaseUrl = (process.env.DATABASE_URL || '').trim();
+const isLocalDb = databaseUrl.includes('localhost') || databaseUrl.includes('127.0.0.1');
+const pgPool = databaseUrl
   ? new Pool({
-      connectionString: process.env.DATABASE_URL,
-      ssl: process.env.DATABASE_URL.includes('localhost') ? false : { rejectUnauthorized: false }
+      connectionString: databaseUrl,
+      ssl: isLocalDb ? false : { rejectUnauthorized: false }
     })
   : null;
+
+let dbHealthy = false;
+let dbLastError = null;
+let dbTableEnsured = false;
+
+if (pgPool) {
+  pgPool.on('error', (err) => {
+    dbHealthy = false;
+    dbLastError = err.message;
+    console.error('PostgreSQL pool error:', err.message);
+  });
+}
 
 // Map<roomCode, RoomObject>
 const rooms = new Map();
 
-async function initStorage() {
-  if (pgPool) {
-    try {
-      await pgPool.query(`
-        CREATE TABLE IF NOT EXISTS chrismaverse_rooms (
-          code TEXT PRIMARY KEY,
-          data JSONB NOT NULL,
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-      `);
-      const { rows } = await pgPool.query('SELECT code, data FROM chrismaverse_rooms');
-      rows.forEach((row) => {
-        if (row && row.code && row.data) {
-          rooms.set(row.code, row.data);
-        }
-      });
-      console.log(`🗄️ Loaded ${rooms.size} room(s) from PostgreSQL`);
-      return;
-    } catch (err) {
-      console.error('PostgreSQL init error, falling back to JSON file:', err.message);
-    }
-  }
+async function ensurePostgresTable() {
+  if (!pgPool || dbTableEnsured) return;
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS chrismaverse_rooms (
+      code TEXT PRIMARY KEY,
+      data JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  dbTableEnsured = true;
+}
 
+function loadRoomsFromJsonFile() {
   try {
     if (fs.existsSync(ROOMS_FILE)) {
       const raw = JSON.parse(fs.readFileSync(ROOMS_FILE, 'utf-8'));
@@ -89,36 +99,104 @@ async function initStorage() {
   }
 }
 
-let saveTimer = null;
-function saveRooms(immediate = false) {
-  const persist = async () => {
+async function initStorage() {
+  if (pgPool) {
     try {
-      const arr = Array.from(rooms.values());
-      const tmpFile = ROOMS_FILE + '.tmp';
-      fs.writeFileSync(tmpFile, JSON.stringify(arr, null, 2));
-      fs.renameSync(tmpFile, ROOMS_FILE);
+      await ensurePostgresTable();
+      const { rows } = await pgPool.query('SELECT code, data FROM chrismaverse_rooms');
+      rows.forEach((row) => {
+        if (row && row.code && row.data) {
+          rooms.set(row.code, row.data);
+        }
+      });
+      dbHealthy = true;
+      dbLastError = null;
+      console.log(`🗄️ Loaded ${rooms.size} room(s) from PostgreSQL`);
+      return;
+    } catch (err) {
+      dbHealthy = false;
+      dbLastError = err.message;
+      console.error('PostgreSQL init error, falling back to JSON file:', err.message);
+    }
+  }
 
-      if (pgPool) {
-        for (const r of arr) {
-          await pgPool.query(
-            `INSERT INTO chrismaverse_rooms (code, data, updated_at)
-             VALUES ($1, $2::jsonb, NOW())
-             ON CONFLICT (code) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
-            [r.code, JSON.stringify(r)]
-          );
+  loadRoomsFromJsonFile();
+}
+
+let saveTimer = null;
+let saveQueue = Promise.resolve();
+const dirtyRoomCodes = new Set();
+let dirtyAllRooms = false;
+
+function enqueuePersist() {
+  const targets = dirtyAllRooms
+    ? Array.from(rooms.values())
+    : Array.from(dirtyRoomCodes)
+        .map((code) => rooms.get(code))
+        .filter(Boolean);
+
+  dirtyRoomCodes.clear();
+  dirtyAllRooms = false;
+
+  saveQueue = saveQueue
+    .then(async () => {
+      try {
+        const arr = Array.from(rooms.values());
+        const tmpFile = ROOMS_FILE + '.tmp';
+        fs.writeFileSync(tmpFile, JSON.stringify(arr, null, 2));
+        fs.renameSync(tmpFile, ROOMS_FILE);
+      } catch (err) {
+        console.error('Error saving rooms to JSON file:', err.message);
+      }
+
+      if (pgPool && targets.length > 0) {
+        try {
+          await ensurePostgresTable();
+          for (const r of targets) {
+            await pgPool.query(
+              `INSERT INTO chrismaverse_rooms (code, data, updated_at)
+               VALUES ($1, $2::jsonb, NOW())
+               ON CONFLICT (code) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+              [r.code, JSON.stringify(r)]
+            );
+          }
+          dbHealthy = true;
+          dbLastError = null;
+        } catch (err) {
+          dbHealthy = false;
+          dbLastError = err.message;
+          console.error('Error saving rooms to PostgreSQL:', err.message);
         }
       }
-    } catch (err) {
-      console.error('Error saving rooms:', err);
-    }
-  };
-  if (immediate) {
-    if (saveTimer) clearTimeout(saveTimer);
-    persist();
-    return;
+    })
+    .catch((err) => {
+      console.error('Unexpected persistence error:', err);
+    });
+
+  return saveQueue;
+}
+
+function saveRooms(immediate = false, roomCode = null) {
+  if (roomCode) {
+    dirtyRoomCodes.add(roomCode);
+  } else {
+    dirtyAllRooms = true;
   }
+
+  if (immediate) {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    return enqueuePersist();
+  }
+
   if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(persist, 150);
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    enqueuePersist();
+  }, 150);
+  return saveQueue;
 }
 
 // Track online sockets: Map<socketId, { roomCode, playerId }>
@@ -305,7 +383,9 @@ function buildClientState(room, viewerId) {
     phase: room.phase,
     pickMode: room.pickMode || 'random',
     seasonStartedAt: room.seasonStartedAt || null,
-    persistentDb: Boolean(pgPool),
+    persistentDb: Boolean(pgPool && dbHealthy),
+    dbConfigured: Boolean(pgPool),
+    dbError: dbHealthy ? null : dbLastError,
     hostId: room.hostId,
     isDemoRoom: !!room.isDemoRoom,
     unclaimedChildren,
@@ -471,7 +551,7 @@ function triggerBotStartupActions(room) {
     });
 
     if (changed) {
-      saveRooms();
+      saveRooms(false, currentRoom.code);
       broadcastRoomState(currentRoom);
     }
   }, 1500);
@@ -485,7 +565,7 @@ app.get('/api/instagram/status', (req, res) => {
   res.json(getInstagramStatus());
 });
 
-app.post('/api/rooms/create', (req, res) => {
+app.post('/api/rooms/create', async (req, res) => {
   const { roomName, roomCode, budget, playerName, avatar, pin, instagramHandle } = req.body || {};
 
   if (!playerName || !playerName.trim()) {
@@ -555,7 +635,7 @@ app.post('/api/rooms/create', (req, res) => {
   };
 
   rooms.set(code, room);
-  saveRooms(true);
+  await saveRooms(true, code);
 
   const token = createToken(code, hostPlayer);
   res.json({
@@ -565,7 +645,7 @@ app.post('/api/rooms/create', (req, res) => {
   });
 });
 
-app.post('/api/rooms/join', (req, res) => {
+app.post('/api/rooms/join', async (req, res) => {
   const { roomCode, playerName, avatar, pin, instagramHandle } = req.body || {};
   const code = sanitizeRoomCode(roomCode);
 
@@ -591,7 +671,7 @@ app.post('/api/rooms/join', (req, res) => {
     }
     if (avatar) existing.avatar = avatar;
     if (isValidInstagramHandle(cleanIg)) existing.instagramHandle = cleanIg;
-    saveRooms();
+    await saveRooms(true, code);
     const token = createToken(code, existing);
     return res.json({
       token,
@@ -638,7 +718,7 @@ app.post('/api/rooms/join', (req, res) => {
     icon: '✨',
     text: `${newPlayer.avatar} ${newPlayer.name} (@${newPlayer.instagramHandle}) joined the party!`
   });
-  saveRooms(true);
+  await saveRooms(true, code);
   broadcastRoomState(room);
 
   const token = createToken(code, newPlayer);
@@ -649,7 +729,7 @@ app.post('/api/rooms/join', (req, res) => {
   });
 });
 
-app.post('/api/rooms/demo', (req, res) => {
+app.post('/api/rooms/demo', async (req, res) => {
   const { playerName, avatar, instagramHandle } = req.body || {};
   const cleanName = (playerName && playerName.trim()) ? playerName.trim().slice(0, 24) : 'Aadhav';
   const cleanIg = normalizeInstagramHandle(instagramHandle);
@@ -741,7 +821,7 @@ app.post('/api/rooms/demo', (req, res) => {
   };
 
   rooms.set(code, room);
-  saveRooms(true);
+  await saveRooms(true, code);
 
   const token = createToken(code, hostPlayer);
   res.json({
@@ -788,7 +868,7 @@ app.get('/api/rooms/backup', (req, res) => {
 });
 
 // Restore room from a Host backup JSON (requires host PIN verification)
-app.post('/api/rooms/restore', (req, res) => {
+app.post('/api/rooms/restore', async (req, res) => {
   const { backup, hostPin } = req.body || {};
   if (!backup || !backup.code || !Array.isArray(backup.players) || !backup.hostId) {
     return res.status(400).json({ error: 'Invalid room backup file.' });
@@ -807,7 +887,7 @@ app.post('/api/rooms/restore', (req, res) => {
 
   backup.code = code;
   rooms.set(code, backup);
-  saveRooms(true);
+  await saveRooms(true, code);
 
   const token = createToken(code, host);
   res.json({
@@ -872,7 +952,7 @@ io.on('connection', (socket) => {
       hobbies: String(wishlist?.hobbies || '').trim().slice(0, 100),
       avoid: String(wishlist?.avoid || '').trim().slice(0, 80)
     };
-    saveRooms();
+    saveRooms(false, r.code);
     broadcastRoomState(r);
     socket.emit('toast', { type: 'success', message: 'Profile & gift hints updated! Your Chris Ma will see them.' });
   });
@@ -927,7 +1007,7 @@ io.on('connection', (socket) => {
       icon: '🤖',
       text: `${bot.avatar} ${bot.name} (AI Player) joined the lobby!`
     });
-    saveRooms();
+    saveRooms(false, r.code);
     broadcastRoomState(r);
   });
 
@@ -938,7 +1018,7 @@ io.on('connection', (socket) => {
     if (targetId === r.hostId) return;
 
     r.players = r.players.filter((p) => p.id !== targetId);
-    saveRooms();
+    saveRooms(false, r.code);
     broadcastRoomState(r);
   });
 
@@ -987,7 +1067,7 @@ io.on('connection', (socket) => {
       text: `Chits drawn & locked until Christmas! Everyone now has their permanent Chris Child for the season!`
     });
 
-    saveRooms(true);
+    saveRooms(true, r.code);
     broadcastRoomState(r);
     io.to(r.code).emit('chits_drawn_event', { roundNumber: r.roundNumber });
     triggerBotStartupActions(r);
@@ -1023,7 +1103,7 @@ io.on('connection', (socket) => {
       text: `Season opened! Everyone can now choose their Chris Child ONCE — locked until Christmas!`
     });
 
-    saveRooms(true);
+    saveRooms(true, r.code);
     broadcastRoomState(r);
     io.to(r.code).emit('chits_drawn_event', { roundNumber: r.roundNumber, pickMode: 'manual' });
   });
@@ -1064,7 +1144,7 @@ io.on('connection', (socket) => {
     me.hasPeeked = true;
     me.xp = (me.xp || 0) + 15;
 
-    saveRooms(true);
+    saveRooms(true, r.code);
     broadcastRoomState(r);
     socket.emit('toast', {
       type: 'success',
@@ -1081,7 +1161,7 @@ io.on('connection', (socket) => {
     if (!p.hasPeeked) {
       p.hasPeeked = true;
       p.xp = (p.xp || 0) + 15;
-      saveRooms();
+      saveRooms(false, r.code);
       broadcastRoomState(r);
     }
   });
@@ -1090,7 +1170,7 @@ io.on('connection', (socket) => {
     dareObj.igStatus = 'sending';
     dareObj.igTargetHandle = childPlayer.instagramHandle || '';
     dareObj.igDetail = 'Sending Instagram DM from @' + getInstagramStatus().officialHandle + '...';
-    saveRooms();
+    saveRooms(false, roomObj.code);
     broadcastRoomState(roomObj);
 
     const result = await sendDareDM({
@@ -1112,7 +1192,7 @@ io.on('connection', (socket) => {
     targetDare.igStatus = result.status;
     targetDare.igDetail = result.detail;
     targetDare.igTargetHandle = childPlayer.instagramHandle || '';
-    saveRooms();
+    saveRooms(false, latestRoom.code);
     broadcastRoomState(latestRoom);
 
     if (notifyMaId) {
@@ -1173,7 +1253,7 @@ io.on('connection', (socket) => {
       text: `Someone's Secret Chris Ma just sent a ${allowedXP} XP dare to ${child.name}!`
     });
 
-    saveRooms();
+    saveRooms(false, r.code);
     broadcastRoomState(r);
     emitToPlayer(r.code, child.id, 'secret_ping', {
       title: 'New Dare from Your Chris Ma! 🎭',
@@ -1198,7 +1278,7 @@ io.on('connection', (socket) => {
           icon: '⚡',
           text: `${child.avatar} ${child.name} completed a dare from their Chris Ma!`
         });
-        saveRooms();
+        saveRooms(false, cur.code);
         broadcastRoomState(cur);
       }, 2500);
     }
@@ -1233,7 +1313,7 @@ io.on('connection', (socket) => {
       text: `${child.avatar} ${child.name} says they completed their "${task.dayLabel}" dare!`
     });
 
-    saveRooms();
+    saveRooms(false, r.code);
     broadcastRoomState(r);
     emitToPlayer(r.code, task.maId, 'secret_ping', {
       title: `${child.name} submitted their dare! ✅`,
@@ -1259,7 +1339,7 @@ io.on('connection', (socket) => {
           icon: '🏆',
           text: `${c.avatar} ${c.name}'s Chris Ma approved their dare (+${t.xpReward} XP)!`
         });
-        saveRooms();
+        saveRooms(false, cur.code);
         broadcastRoomState(cur);
         emitToPlayer(cur.code, c.id, 'secret_ping', {
           title: `Dare Approved! +${t.xpReward} XP 🏆`,
@@ -1309,7 +1389,7 @@ io.on('connection', (socket) => {
       });
     }
 
-    saveRooms();
+    saveRooms(false, r.code);
     broadcastRoomState(r);
   });
 
@@ -1336,7 +1416,7 @@ io.on('connection', (socket) => {
         timestamp: new Date().toISOString()
       });
 
-      saveRooms();
+      saveRooms(false, r.code);
       broadcastRoomState(r);
       emitToPlayer(r.code, childId, 'secret_ping', {
         title: 'Whisper from Your Secret Chris Ma 🎭',
@@ -1353,7 +1433,7 @@ io.on('connection', (socket) => {
             text: BOT_CHILD_REPLIES[Math.floor(Math.random() * BOT_CHILD_REPLIES.length)],
             timestamp: new Date().toISOString()
           });
-          saveRooms();
+          saveRooms(false, cur.code);
           broadcastRoomState(cur);
         }, 1400);
       }
@@ -1370,7 +1450,7 @@ io.on('connection', (socket) => {
         timestamp: new Date().toISOString()
       });
 
-      saveRooms();
+      saveRooms(false, r.code);
       broadcastRoomState(r);
       emitToPlayer(r.code, maId, 'secret_ping', {
         title: `Message from Your Chris Child (${sender.name}) 🎁`,
@@ -1387,7 +1467,7 @@ io.on('connection', (socket) => {
             text: BOT_MA_REPLIES[Math.floor(Math.random() * BOT_MA_REPLIES.length)],
             timestamp: new Date().toISOString()
           });
-          saveRooms();
+          saveRooms(false, cur.code);
           broadcastRoomState(cur);
         }, 1400);
       }
@@ -1403,7 +1483,7 @@ io.on('connection', (socket) => {
     if (!suspect) return;
 
     r.guesses[socket.playerId] = suspectId;
-    saveRooms();
+    saveRooms(false, r.code);
     broadcastRoomState(r);
     socket.emit('toast', { type: 'success', message: `Locked guess: You think ${suspect.name} is your Chris Ma! 🕵️` });
   });
@@ -1429,7 +1509,7 @@ io.on('connection', (socket) => {
 
     r.chatMessages.push(msg);
     if (r.chatMessages.length > 100) r.chatMessages = r.chatMessages.slice(-100);
-    saveRooms();
+    saveRooms(false, r.code);
     io.to(r.code).emit('chat_message', msg);
   });
 
@@ -1461,7 +1541,7 @@ io.on('connection', (socket) => {
     if (idx === -1) item.reactions[emoji].push(socket.playerId);
     else item.reactions[emoji].splice(idx, 1);
 
-    saveRooms();
+    saveRooms(false, r.code);
     broadcastRoomState(r);
   });
 
@@ -1528,7 +1608,7 @@ io.on('connection', (socket) => {
       text: `THE GRAND REVEAL IS LIVE! All Secret Chris Ma & Chris Child pairs are now unmasked!`
     });
 
-    saveRooms(true);
+    saveRooms(true, r.code);
     broadcastRoomState(r);
     io.to(r.code).emit('grand_reveal_event', { roundNumber: r.roundNumber });
   });
@@ -1558,7 +1638,7 @@ io.on('connection', (socket) => {
       text: `Christmas Season #${r.roundNumber} Lobby opened! Waiting for the host to lock in chits.`
     });
 
-    saveRooms(true);
+    saveRooms(true, r.code);
     broadcastRoomState(r);
   });
 
@@ -1589,3 +1669,30 @@ initStorage().then(() => {
     console.log(`🎄 ChrisMaVerse (Chris Ma Chris Child) running on http://localhost:${PORT}`);
   });
 });
+
+async function gracefulShutdown(signal) {
+  console.log(`Received ${signal}, flushing room data before exit...`);
+  try {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      await enqueuePersist();
+    } else {
+      await saveQueue;
+    }
+  } catch (err) {
+    console.error('Error flushing saves during shutdown:', err.message);
+  }
+  try {
+    await new Promise((resolve) => server.close(resolve));
+  } catch {}
+  if (pgPool) {
+    try {
+      await pgPool.end();
+    } catch {}
+  }
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

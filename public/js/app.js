@@ -826,10 +826,16 @@
     if (dbPill) {
       if (roomState.persistentDb) {
         dbPill.className = 'px-2.5 py-1 rounded-full text-[10px] font-mono font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
-        dbPill.textContent = '🗄️ Cloud DB Saved';
+        dbPill.textContent = '🗄️ Cloud DB Auto-Saved';
+        dbPill.title = 'Room data is automatically persisted to PostgreSQL on every change.';
+      } else if (roomState.dbConfigured) {
+        dbPill.className = 'px-2.5 py-1 rounded-full text-[10px] font-mono font-bold bg-rose-500/15 text-rose-300 border border-rose-500/40';
+        dbPill.textContent = '⚠️ Cloud DB Error (Temp File Fallback)';
+        dbPill.title = roomState.dbError || 'PostgreSQL connection failed; check Render DATABASE_URL and logs.';
       } else {
         dbPill.className = 'px-2.5 py-1 rounded-full text-[10px] font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30';
         dbPill.textContent = '💾 File Storage (Set DATABASE_URL for cloud persistence)';
+        dbPill.title = 'Local JSON file storage only; resets on ephemeral hosts.';
       }
     }
 
@@ -856,7 +862,17 @@
       subtext.textContent = 'Check the Grand Reveal tab to see the full Chris Ma — Chris Child chain & award winners!';
     }
 
-    document.getElementById('btn-export-backup').classList.toggle('hidden', !isHost);
+    const exportBtn = document.getElementById('btn-export-backup');
+    if (exportBtn) {
+      exportBtn.classList.toggle('hidden', !isHost);
+      const labelSpan = exportBtn.querySelector('span');
+      if (labelSpan) {
+        labelSpan.textContent = roomState.persistentDb ? 'Export Backup (Optional)' : 'Save Room Backup';
+      }
+      exportBtn.title = roomState.persistentDb
+        ? 'Your room auto-saves to Cloud DB. Optional manual JSON export.'
+        : 'Download room backup JSON';
+    }
     document.getElementById('btn-add-bot').classList.toggle('hidden', !(isHost && phase === 'lobby'));
     document.getElementById('btn-manual-pick').classList.toggle('hidden', !(isHost && phase === 'lobby'));
     document.getElementById('btn-draw-chits').classList.toggle('hidden', !(isHost && phase === 'lobby'));
@@ -1522,19 +1538,33 @@
     }
 
     if (authToken) {
-      try {
-        const res = await fetch('/api/rooms/me', {
-          headers: { Authorization: `Bearer ${authToken}` }
-        });
-        if (!res.ok) throw new Error('Invalid session');
-        const data = await res.json();
-        enterMainApp(authToken, data.state);
-        return;
-      } catch {
-        localStorage.removeItem(TOKEN_KEY);
-        authToken = null;
-        showAuthScreen();
+      const delays = [0, 1500, 3000];
+      for (let attempt = 0; attempt < delays.length; attempt++) {
+        if (delays[attempt] > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+        }
+        try {
+          const res = await fetch('/api/rooms/me', {
+            headers: { Authorization: `Bearer ${authToken}` }
+          });
+          if (res.ok) {
+            const data = await res.json();
+            enterMainApp(authToken, data.state);
+            return;
+          }
+          if (res.status === 401 || res.status === 404) {
+            localStorage.removeItem(TOKEN_KEY);
+            authToken = null;
+            showAuthScreen();
+            return;
+          }
+          // 5xx (e.g. Render cold start) — retry without clearing token
+        } catch {
+          // Network/timeout during server wake-up — retry without clearing token
+        }
       }
+      showAuthScreen();
+      showToast('Server is waking up. Refresh in a few seconds to auto-reconnect, or rejoin with your Room Code & PIN.', 'info', 'Reconnecting...');
     } else {
       showAuthScreen();
     }
