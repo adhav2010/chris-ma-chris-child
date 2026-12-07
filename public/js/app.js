@@ -565,7 +565,9 @@
   // ==========================================
   window.switchTab = function (tab) {
     currentTab = tab;
-    const tabs = ['chit', 'child', 'ma', 'lounge', 'reveal'];
+    const tabs = ['chit', 'child', 'ma', 'lounge', 'verify', 'reveal'];
+    const showVerifyTab = Boolean(roomState && roomState.me?.isHost && roomState.phase === 'playing');
+    const showRevealTab = Boolean(roomState && roomState.phase === 'revealed');
     tabs.forEach((t) => {
       const panel = document.getElementById(`tab-content-${t}`);
       const dBtn = document.getElementById(`tab-btn-${t}`);
@@ -574,19 +576,24 @@
 
       if (panel) panel.classList.toggle('hidden', !active);
       if (dBtn) {
+        const shouldHide = (t === 'reveal' && !showRevealTab) || (t === 'verify' && !showVerifyTab);
         if (active) {
-          dBtn.className = 'tab-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all bg-indigo-600 text-white shadow-md shadow-indigo-600/30';
+          dBtn.className = `tab-btn ${shouldHide ? 'hidden' : ''} px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all bg-indigo-600 text-white shadow-md shadow-indigo-600/30`;
         } else {
-          const revealTint = t === 'reveal' ? 'text-amber-300 hover:text-white hover:bg-amber-500/20' : 'text-slate-400 hover:text-white hover:bg-slate-800/80';
-          const hiddenClass = (t === 'reveal' && (!roomState || roomState.phase !== 'revealed')) ? 'hidden' : '';
-          dBtn.className = `tab-btn ${hiddenClass} px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all ${revealTint}`;
+          const tint = t === 'reveal'
+            ? 'text-amber-300 hover:text-white hover:bg-amber-500/20'
+            : t === 'verify'
+              ? 'text-emerald-300 hover:text-white hover:bg-emerald-500/20'
+              : 'text-slate-400 hover:text-white hover:bg-slate-800/80';
+          dBtn.className = `tab-btn ${shouldHide ? 'hidden' : ''} px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all ${tint}`;
         }
       }
       if (mBtn) {
+        const shouldHide = (t === 'reveal' && !showRevealTab) || (t === 'verify' && !showVerifyTab);
         mBtn.className = active
           ? 'px-2.5 py-1.5 rounded-lg font-bold text-indigo-400 bg-indigo-500/10 whitespace-nowrap'
-          : 'px-2.5 py-1.5 rounded-lg font-bold text-slate-400 whitespace-nowrap';
-        if (t === 'reveal' && (!roomState || roomState.phase !== 'revealed')) {
+          : `px-2.5 py-1.5 rounded-lg font-bold ${t === 'verify' ? 'text-emerald-300' : t === 'reveal' ? 'text-amber-300' : 'text-slate-400'} whitespace-nowrap`;
+        if (shouldHide) {
           mBtn.classList.add('hidden');
         }
       }
@@ -885,6 +892,15 @@
     document.getElementById('nav-user-xp').textContent = me.xp || 0;
     document.getElementById('nav-host-badge').classList.toggle('hidden', !me.isHost);
 
+    const verifyDesktop = document.getElementById('tab-btn-verify');
+    const verifyMobile = document.getElementById('mobile-tab-btn-verify');
+    const showVerifyTab = Boolean(me.isHost && roomState.phase === 'playing');
+    if (verifyDesktop) verifyDesktop.classList.toggle('hidden', !showVerifyTab);
+    if (verifyMobile) verifyMobile.classList.toggle('hidden', !showVerifyTab);
+    if (!showVerifyTab && currentTab === 'verify') {
+      switchTab('chit');
+    }
+
     const revealDesktop = document.getElementById('tab-btn-reveal');
     const revealMobile = document.getElementById('mobile-tab-btn-reveal');
     const isRevealed = roomState.phase === 'revealed';
@@ -903,6 +919,11 @@
     if (bHostVerify) {
       bHostVerify.textContent = hostPendingVerify;
       bHostVerify.classList.toggle('hidden', hostPendingVerify === 0);
+    }
+    const bMobileHostVerify = document.getElementById('mobile-badge-host-verify');
+    if (bMobileHostVerify) {
+      bMobileHostVerify.textContent = hostPendingVerify;
+      bMobileHostVerify.classList.toggle('hidden', hostPendingVerify === 0);
     }
 
     const bChild = document.getElementById('badge-child-pending');
@@ -1012,10 +1033,11 @@
     }
     document.getElementById('btn-trigger-reveal').classList.toggle('hidden', !(isHost && phase === 'playing'));
 
-    // Host Dare Verification Queue
+    // Host Dare Verification Banner + Dedicated Verification Page
     const verifySection = document.getElementById('host-verification-section');
     const verifyList = document.getElementById('host-verification-list');
     const verifyCountPill = document.getElementById('host-verify-count-pill');
+    const verifyPageCountPill = document.getElementById('host-verify-page-count-pill');
     if (verifySection && verifyList) {
       const showVerify = isHost && phase === 'playing';
       verifySection.classList.toggle('hidden', !showVerify);
@@ -1024,12 +1046,13 @@
         const pending = q.pending || [];
         const recent = q.recentlyVerified || [];
 
-        if (verifyCountPill) {
-          verifyCountPill.textContent = pending.length === 0 ? '0 Waiting' : `${pending.length} Waiting Verification`;
-          verifyCountPill.className = pending.length > 0
+        [verifyCountPill, verifyPageCountPill].forEach((pillEl) => {
+          if (!pillEl) return;
+          pillEl.textContent = pending.length === 0 ? '0 Waiting' : `${pending.length} Waiting Verification`;
+          pillEl.className = pending.length > 0
             ? 'px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 animate-pulse'
             : 'px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700';
-        }
+        });
 
         const renderCompletionIgBadge = (t) => {
           const igTarget = t.completionIgTargetHandle ? `@${t.completionIgTargetHandle}` : (t.childInstagramHandle ? `@${t.childInstagramHandle}` : 'IG');

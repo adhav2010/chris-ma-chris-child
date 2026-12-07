@@ -7,7 +7,7 @@
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="/socket.io/socket.io.js"></script>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
-  <link rel="stylesheet" href="/css/style.css">
+  <link rel="stylesheet" href="/css/style.css?v=20261208">
   <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.2/dist/confetti.browser.min.js"></script>
   <script>
     (function() {
@@ -258,7 +258,6 @@
           <button onclick="switchTab('chit')" id="tab-btn-chit" class="tab-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all bg-indigo-600 text-white shadow-md shadow-indigo-600/30">
             <i class="fa-solid fa-envelope-open-text text-xs"></i>
             <span>Chit & Lobby</span>
-            <span id="badge-host-verify" class="hidden px-1.5 py-0.5 text-[10px] font-black rounded-full bg-emerald-400 text-slate-950 animate-pulse">0</span>
           </button>
           <button onclick="switchTab('child')" id="tab-btn-child" class="tab-btn px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all text-slate-400 hover:text-white hover:bg-slate-800/80">
             <i class="fa-solid fa-gift text-xs"></i>
@@ -274,6 +273,11 @@
             <i class="fa-solid fa-comments text-xs"></i>
             <span>Public Lounge</span>
             <span id="badge-chat-unread" class="hidden px-1.5 py-0.5 text-[10px] font-black rounded-full bg-emerald-500 text-slate-950">0</span>
+          </button>
+          <button onclick="switchTab('verify')" id="tab-btn-verify" class="tab-btn hidden px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all text-emerald-300 hover:text-white hover:bg-emerald-500/20">
+            <i class="fa-solid fa-clipboard-check text-xs"></i>
+            <span>Verify Dares</span>
+            <span id="badge-host-verify" class="hidden px-1.5 py-0.5 text-[10px] font-black rounded-full bg-emerald-400 text-slate-950 animate-pulse">0</span>
           </button>
           <button onclick="switchTab('reveal')" id="tab-btn-reveal" class="tab-btn hidden px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all text-amber-300 hover:text-white hover:bg-amber-500/20">
             <i class="fa-solid fa-champagne-glasses text-xs"></i>
@@ -319,6 +323,10 @@
         </button>
         <button onclick="switchTab('lounge')" id="mobile-tab-btn-lounge" class="px-2.5 py-1.5 rounded-lg font-bold text-slate-400 whitespace-nowrap">
           <i class="fa-solid fa-comments mr-1"></i>Lounge
+        </button>
+        <button onclick="switchTab('verify')" id="mobile-tab-btn-verify" class="hidden px-2.5 py-1.5 rounded-lg font-bold text-emerald-300 whitespace-nowrap">
+          <i class="fa-solid fa-clipboard-check mr-1"></i>Verify
+          <span id="mobile-badge-host-verify" class="hidden ml-0.5 px-1.5 py-0.5 text-[9px] font-black rounded-full bg-emerald-400 text-slate-950">0</span>
         </button>
         <button onclick="switchTab('reveal')" id="mobile-tab-btn-reveal" class="hidden px-2.5 py-1.5 rounded-lg font-bold text-amber-300 whitespace-nowrap">
           <i class="fa-solid fa-champagne-glasses mr-1"></i>Reveal
@@ -419,23 +427,26 @@
           </div>
         </div>
 
-        <!-- HOST DARE VERIFICATION QUEUE (Host-only during 'playing') -->
-        <div id="host-verification-section" class="hidden glass-panel rounded-3xl p-5 sm:p-6 border border-emerald-500/40 space-y-4">
-          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <!-- HOST DARE VERIFICATION BANNER (Quick link to dedicated Verify Dares page) -->
+        <div id="host-verification-section" class="hidden glass-panel rounded-3xl p-4 sm:p-5 border border-emerald-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="flex items-center gap-3">
+            <div class="w-10 h-10 rounded-2xl bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-lg shrink-0">
+              🔍
+            </div>
             <div>
               <div class="flex items-center gap-2 flex-wrap">
-                <span class="px-3 py-1 rounded-full text-[10px] font-mono uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                  🔍 Host Verification
-                </span>
+                <span class="text-sm font-black text-white">Host Dare Verification</span>
                 <span id="host-verify-count-pill" class="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700">
                   0 Waiting
                 </span>
               </div>
-              <h3 class="text-lg sm:text-xl font-black text-white font-heading mt-2">Verify Completed Dares &amp; Send Completion DM</h3>
-              <p class="text-xs text-slate-400 mt-0.5">When a Chris Child submits dare proof, verify it here — once verified, they get XP and an Instagram DM confirming their dare is completed!</p>
+              <p class="text-xs text-slate-400 mt-0.5">Verify submitted dares from Chris Children and automatically send their completion Instagram DM.</p>
             </div>
           </div>
-          <div id="host-verification-list" class="space-y-3"></div>
+          <button type="button" onclick="switchTab('verify')" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black transition flex items-center justify-center gap-2 shadow-md shrink-0">
+            <i class="fa-solid fa-clipboard-check"></i>
+            <span>Open Verification Page →</span>
+          </button>
         </div>
 
         <!-- ONE-TIME CHRIS CHILD PICKER (Shown only in Manual Pick mode before player locks in their choice) -->
@@ -876,7 +887,35 @@
       </div>
 
       <!-- ========================================== -->
-      <!-- TAB 5: GRAND REVEAL FINALE -->
+      <!-- TAB 5: HOST DARE VERIFICATION PAGE -->
+      <!-- ========================================== -->
+      <div id="tab-content-verify" class="hidden h-full overflow-y-auto p-4 sm:p-6 lg:p-8 max-w-5xl mx-auto space-y-6">
+        <div class="glass-panel rounded-3xl p-5 sm:p-6 border border-emerald-500/40 space-y-4">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="px-3 py-1 rounded-full text-[10px] font-mono uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                  🔍 Host Verification Page
+                </span>
+                <span id="host-verify-page-count-pill" class="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700">
+                  0 Waiting
+                </span>
+              </div>
+              <h2 class="text-2xl sm:text-3xl font-black text-white font-heading mt-2">Verify Completed Dares ✅</h2>
+              <p class="text-xs sm:text-sm text-slate-400 mt-1">Review dares submitted by Chris Children. When you verify a dare, they receive XP and an Instagram DM confirming it was completed successfully!</p>
+            </div>
+            <button type="button" onclick="sendDareRemindersNow('both')" class="px-4 py-2.5 rounded-xl bg-amber-600/85 hover:bg-amber-500 border border-amber-400/50 text-white text-xs font-bold transition flex items-center gap-2 shadow-md shrink-0">
+              <i class="fa-solid fa-bell"></i>
+              <span>Send Reminder DMs Now</span>
+            </button>
+          </div>
+
+          <div id="host-verification-list" class="space-y-3 pt-2 border-t border-slate-800/80"></div>
+        </div>
+      </div>
+
+      <!-- ========================================== -->
+      <!-- TAB 6: GRAND REVEAL FINALE -->
       <!-- ========================================== -->
       <div id="tab-content-reveal" class="hidden h-full overflow-y-auto p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto space-y-6">
         <div class="glass-panel rounded-3xl p-6 sm:p-8 border border-amber-500/40 text-center relative overflow-hidden">
@@ -913,6 +952,6 @@
     </div>
   </div>
 
-  <script src="/js/app.js"></script>
+  <script src="/js/app.js?v=20261208"></script>
 </body>
 </html>
