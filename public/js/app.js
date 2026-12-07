@@ -757,6 +757,20 @@
     playSound('click');
   };
 
+  window.resendMyWelcomeDM = function () {
+    if (!socket || !roomState || roomState.phase !== 'playing') return;
+    socket.emit('resend_my_welcome_dm');
+    playSound('click');
+  };
+
+  window.resendAllWelcomeDMs = function () {
+    if (!socket || !roomState || roomState.phase !== 'playing') return;
+    if (confirm('Resend Instagram welcome DMs & follow requests to all assigned participants?')) {
+      socket.emit('resend_all_welcome_dms');
+      playSound('click');
+    }
+  };
+
   window.lockGuess = function (suspectId) {
     if (!socket || !roomState || roomState.phase !== 'playing') return;
     socket.emit('lock_guess', { suspectId });
@@ -942,6 +956,10 @@
     document.getElementById('btn-add-bot').classList.toggle('hidden', !(isHost && phase === 'lobby'));
     document.getElementById('btn-manual-pick').classList.toggle('hidden', !(isHost && phase === 'lobby'));
     document.getElementById('btn-draw-chits').classList.toggle('hidden', !(isHost && phase === 'lobby'));
+    const resendAllBtn = document.getElementById('btn-resend-all-welcome');
+    if (resendAllBtn) {
+      resendAllBtn.classList.toggle('hidden', !(isHost && phase === 'playing'));
+    }
     document.getElementById('btn-trigger-reveal').classList.toggle('hidden', !(isHost && phase === 'playing'));
 
     // One-Time Manual Pick Section
@@ -1107,6 +1125,17 @@
     const rulesBudgetEl = document.getElementById('chris-ma-rules-budget');
     if (rulesBudgetEl) {
       rulesBudgetEl.textContent = `Budget: ${roomState.budget || 'Fun & Thoughtful'}`;
+    }
+    const resendMyWelcomeBtn = document.getElementById('btn-resend-my-welcome');
+    if (resendMyWelcomeBtn) {
+      const canResendMine = Boolean(
+        roomState.phase === 'playing' &&
+        roomState.me &&
+        !roomState.me.isBot &&
+        roomState.me.instagramHandle &&
+        roomState.myChrisChild
+      );
+      resendMyWelcomeBtn.classList.toggle('hidden', !canResendMine);
     }
     const rulesSummaryEl = document.getElementById('chris-ma-rules-summary');
     if (rulesSummaryEl) {

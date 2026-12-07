@@ -602,6 +602,53 @@ async function onboardRoomParticipantsOnDraw(roomObj, notifyHostId, { sendWelcom
   }
 }
 
+async function dispatchWelcomeInstagramDM(roomObj, maPlayer, childPlayer, { notifyOnResult = false } = {}) {
+  if (!roomObj || !maPlayer || !childPlayer || maPlayer.isBot || !maPlayer.instagramHandle) return;
+  try {
+    const result = await sendWelcomeAndRulesDM({
+      roomName: roomObj.name,
+      roomCode: roomObj.code,
+      budget: roomObj.budget || 'Fun & Thoughtful',
+      maName: maPlayer.name,
+      maHandle: maPlayer.instagramHandle,
+      isBot: !!maPlayer.isBot,
+      childName: childPlayer.name,
+      childHandle: childPlayer.instagramHandle || '',
+      childIsBot: !!childPlayer.isBot,
+      cooldownHours: DARE_COOLDOWN_HOURS
+    });
+
+    if (!result) return;
+    if (result.status === 'failed') {
+      console.error(`[IG WELCOME DM ERROR] @${maPlayer.instagramHandle}:`, result.detail);
+      emitToPlayer(roomObj.code, maPlayer.id, 'toast', {
+        type: 'error',
+        message: `Welcome IG DM failed for @${maPlayer.instagramHandle}: ${result.detail}`
+      });
+    } else if (notifyOnResult) {
+      if (result.status === 'sent') {
+        emitToPlayer(roomObj.code, maPlayer.id, 'toast', {
+          type: 'success',
+          message: `Welcome IG DM sent from @${getInstagramStatus().officialHandle} to @${maPlayer.instagramHandle}!`
+        });
+      } else {
+        emitToPlayer(roomObj.code, maPlayer.id, 'toast', {
+          type: 'info',
+          message: result.detail
+        });
+      }
+    }
+  } catch (err) {
+    console.error(`[IG WELCOME DM ERROR] @${maPlayer.instagramHandle}:`, err.message);
+    if (notifyOnResult) {
+      emitToPlayer(roomObj.code, maPlayer.id, 'toast', {
+        type: 'error',
+        message: `Welcome IG DM failed for @${maPlayer.instagramHandle}: ${err.message}`
+      });
+    }
+  }
+}
+
 // Bot simulation helpers for Solo / Demo mode
 const BOT_DARES = [
   { title: 'Drop your funniest one-liner or pun in the Public Lounge!', dayLabel: 'Warmup Dare', xpReward: 50 },
@@ -1301,32 +1348,7 @@ io.on('connection', (socket) => {
       body: `Welcome! You are Chris Ma to ${child.name}${childHandlePart}. Rules: Keep it secret until Christmas, ${dareRule}, budget: ${r.budget || 'Fun & Thoughtful'}.`
     });
 
-    if (!me.isBot && me.instagramHandle) {
-      sendWelcomeAndRulesDM({
-        roomName: r.name,
-        roomCode: r.code,
-        budget: r.budget || 'Fun & Thoughtful',
-        maName: me.name,
-        maHandle: me.instagramHandle,
-        isBot: !!me.isBot,
-        childName: child.name,
-        childHandle: child.instagramHandle || '',
-        childIsBot: !!child.isBot,
-        cooldownHours: DARE_COOLDOWN_HOURS
-      })
-        .then((result) => {
-          if (result && result.status === 'failed') {
-            console.error(`[IG WELCOME DM ERROR] @${me.instagramHandle}:`, result.detail);
-            emitToPlayer(r.code, me.id, 'toast', {
-              type: 'error',
-              message: `Welcome IG DM failed for @${me.instagramHandle}: ${result.detail}`
-            });
-          }
-        })
-        .catch((err) => {
-          console.error(`[IG WELCOME DM ERROR] @${me.instagramHandle}:`, err.message);
-        });
-    }
+    dispatchWelcomeInstagramDM(r, me, child, { notifyOnResult: false });
   });
 
   // Mark chit as peeked
@@ -1478,6 +1500,42 @@ io.on('connection', (socket) => {
     const child = findPlayer(r, task.childId);
     if (!child) return;
     dispatchDareInstagramDM(r, child, task, socket.playerId);
+  });
+
+  // Resend Welcome & Chris Child assignment DM to the requesting player
+  socket.on('resend_my_welcome_dm', () => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+    const me = findPlayer(r, socket.playerId);
+    if (!me || me.isBot) return;
+    const childId = r.assignments ? r.assignments[me.id] : null;
+    const child = childId ? findPlayer(r, childId) : null;
+    if (!child) {
+      return socket.emit('toast', { type: 'error', message: 'Pick your Chris Child first before resending your welcome DM!' });
+    }
+    if (!me.instagramHandle) {
+      return socket.emit('toast', { type: 'error', message: 'Add your Instagram @username in My Gift Hints first!' });
+    }
+    const now = Date.now();
+    if (me.lastWelcomeResendAt && now - me.lastWelcomeResendAt < 15000) {
+      return socket.emit('toast', { type: 'info', message: 'Please wait a few seconds before resending again.' });
+    }
+    me.lastWelcomeResendAt = now;
+    socket.emit('toast', { type: 'info', message: `Sending welcome IG DM to @${me.instagramHandle}...` });
+    dispatchWelcomeInstagramDM(r, me, child, { notifyOnResult: true });
+  });
+
+  // Host triggers welcome IG DM onboarding again for all assigned participants
+  socket.on('resend_all_welcome_dms', () => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.hostId !== socket.playerId || r.phase !== 'playing') return;
+    const now = Date.now();
+    if (r.lastBulkWelcomeResendAt && now - r.lastBulkWelcomeResendAt < 30000) {
+      return socket.emit('toast', { type: 'info', message: 'Please wait 30 seconds before resending to the whole room again.' });
+    }
+    r.lastBulkWelcomeResendAt = now;
+    socket.emit('toast', { type: 'info', message: 'Resending welcome IG DMs & follow requests to participants...' });
+    onboardRoomParticipantsOnDraw(r, r.hostId, { sendWelcomeDMs: true });
   });
 
   // Chris Child submits dare completion

@@ -402,6 +402,10 @@
               <i class="fa-solid fa-shuffle"></i>
               <span>Draw Chits & Lock Till Christmas!</span>
             </button>
+            <button id="btn-resend-all-welcome" onclick="resendAllWelcomeDMs()" class="hidden px-4 py-2.5 rounded-xl bg-pink-600/80 hover:bg-pink-500 border border-pink-400/50 text-white text-xs font-bold transition flex items-center gap-2 shadow-md">
+              <i class="fa-brands fa-instagram"></i>
+              <span>Resend Welcome DMs</span>
+            </button>
             <button id="btn-trigger-reveal" onclick="confirmGrandReveal()" class="hidden px-5 py-2.5 rounded-xl btn-glow-primary text-white text-xs font-black transition flex items-center gap-2 shadow-lg">
               <i class="fa-solid fa-champagne-glasses"></i>
               <span>Christmas Grand Reveal 🎉</span>
@@ -612,7 +616,13 @@
                 <i class="fa-solid fa-scroll"></i>
                 <span>Chris Ma Mission &amp; Rules</span>
               </div>
-              <span id="chris-ma-rules-budget" class="text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-200">Budget: —</span>
+              <div class="flex items-center gap-2 flex-wrap">
+                <button id="btn-resend-my-welcome" type="button" onclick="resendMyWelcomeDM()" class="hidden text-[11px] font-bold px-3 py-1 rounded-full bg-pink-600/85 hover:bg-pink-500 text-white transition flex items-center gap-1.5 shadow-sm">
+                  <i class="fa-brands fa-instagram"></i>
+                  <span>Resend My Welcome DM</span>
+                </button>
+                <span id="chris-ma-rules-budget" class="text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-200">Budget: —</span>
+              </div>
             </div>
             <p id="chris-ma-rules-summary" class="text-xs text-slate-200 leading-relaxed">
               Keep your identity 100% secret until the Grand Reveal, send 1 dare per day (delivered anonymously via Instagram DM), drop clues in Secret Chat, and accept our Instagram follow request so your own DMs arrive directly!
