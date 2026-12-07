@@ -13,11 +13,18 @@ const {
   normalizeInstagramHandle,
   isValidInstagramHandle,
   getInstagramStatus,
-  sendDareDM
+  sendDareDM,
+  sendWelcomeAndRulesDM,
+  onboardParticipantsOnDraw
 } = require('./services/instagram');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'chrismaverse_secret_key_2026_festive';
 const PORT = process.env.PORT || 3000;
+const rawCooldownEnv = (process.env.DARE_COOLDOWN_HOURS || '').trim();
+const parsedCooldownHours = rawCooldownEnv === '' ? NaN : Number(rawCooldownEnv);
+const DARE_COOLDOWN_HOURS =
+  Number.isFinite(parsedCooldownHours) && parsedCooldownHours >= 0 ? parsedCooldownHours : 24;
+const DARE_COOLDOWN_MS = DARE_COOLDOWN_HOURS * 60 * 60 * 1000;
 
 const app = express();
 const server = http.createServer(app);
@@ -267,6 +274,54 @@ function getValidManualTargets(room, pickerId) {
   return candidates;
 }
 
+function getDareCooldownInfo(room, maId) {
+  if (!maId || DARE_COOLDOWN_MS <= 0) {
+    return {
+      onCooldown: false,
+      cooldownMs: DARE_COOLDOWN_MS,
+      lastDareAt: null,
+      nextDareAt: null,
+      remainingMs: 0
+    };
+  }
+  let latestMs = 0;
+  for (const t of room.tasks || []) {
+    if (t.maId !== maId || !t.createdAt) continue;
+    const ms = new Date(t.createdAt).getTime();
+    if (Number.isFinite(ms) && ms > latestMs) {
+      latestMs = ms;
+    }
+  }
+  if (!latestMs) {
+    return {
+      onCooldown: false,
+      cooldownMs: DARE_COOLDOWN_MS,
+      lastDareAt: null,
+      nextDareAt: null,
+      remainingMs: 0
+    };
+  }
+  const nextDareMs = latestMs + DARE_COOLDOWN_MS;
+  const remainingMs = Math.max(0, nextDareMs - Date.now());
+  return {
+    onCooldown: remainingMs > 0,
+    cooldownMs: DARE_COOLDOWN_MS,
+    lastDareAt: new Date(latestMs).toISOString(),
+    nextDareAt: new Date(nextDareMs).toISOString(),
+    remainingMs
+  };
+}
+
+function formatRemainingDuration(ms) {
+  const totalSecs = Math.max(0, Math.ceil(ms / 1000));
+  const hrs = Math.floor(totalSecs / 3600);
+  const mins = Math.floor((totalSecs % 3600) / 60);
+  const secs = totalSecs % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
 // Build strictly privacy-safe state for a specific player
 function buildClientState(room, viewerId) {
   const onlineSet = getOnlinePlayerSet(room.code);
@@ -418,6 +473,8 @@ function buildClientState(room, viewerId) {
         }
       : null,
     instagramStatus: getInstagramStatus(),
+    dareCooldownHours: DARE_COOLDOWN_HOURS,
+    dareCooldown: viewer ? getDareCooldownInfo(room, viewerId) : null,
     myChrisMaRevealed: room.phase === 'revealed' && myMaId ? findPlayer(room, myMaId) : null,
     players: publicPlayers,
     tasksForMyChild,
@@ -463,6 +520,86 @@ function pushFeedItem(room, item) {
     room.publicFeed = room.publicFeed.slice(-100);
   }
   return entry;
+}
+
+function notifyChrisMasInApp(roomObj) {
+  for (const ma of roomObj.players || []) {
+    if (ma.isBot) continue;
+    const childId = roomObj.assignments ? roomObj.assignments[ma.id] : null;
+    const child = childId ? findPlayer(roomObj, childId) : null;
+    if (!child) continue;
+
+    const childHandlePart =
+      child.instagramHandle && !child.isBot ? ` (@${child.instagramHandle})` : '';
+    const dareRule =
+      DARE_COOLDOWN_HOURS > 0
+        ? `Send 1 dare every ${DARE_COOLDOWN_HOURS}h`
+        : 'Send secret dares anytime';
+
+    emitToPlayer(roomObj.code, ma.id, 'secret_ping', {
+      title: `Your Secret Chris Child: ${child.name} 🎭`,
+      body: `Welcome! You are Chris Ma to ${child.name}${childHandlePart}. Rules: Keep it secret until Christmas, ${dareRule}, budget: ${roomObj.budget || 'Fun & Thoughtful'}.`
+    });
+  }
+}
+
+async function onboardRoomParticipantsOnDraw(roomObj, notifyHostId, { sendWelcomeDMs = false } = {}) {
+  const participants = (roomObj.players || [])
+    .filter((p) => !p.isBot && p.instagramHandle)
+    .map((p) => {
+      const childId = sendWelcomeDMs && roomObj.assignments ? roomObj.assignments[p.id] : null;
+      const child = childId ? findPlayer(roomObj, childId) : null;
+      return {
+        roomName: roomObj.name,
+        roomCode: roomObj.code,
+        budget: roomObj.budget || 'Fun & Thoughtful',
+        maName: p.name,
+        maHandle: p.instagramHandle,
+        isBot: !!p.isBot,
+        childName: child ? child.name : '',
+        childHandle: child ? child.instagramHandle || '' : '',
+        childIsBot: child ? !!child.isBot : false,
+        cooldownHours: DARE_COOLDOWN_HOURS
+      };
+    });
+
+  if (participants.length === 0) return;
+
+  const officialHandle = getInstagramStatus().officialHandle;
+  const result = await onboardParticipantsOnDraw(participants);
+
+  const latestRoom = rooms.get(roomObj.code);
+  if (!latestRoom) return;
+
+  if (result.status === 'done') {
+    const sentFollows = result.summary?.followedOrRequested || 0;
+    const dmsSent = result.summary?.dmsSent || 0;
+    if (sentFollows > 0 || dmsSent > 0) {
+      const parts = [];
+      if (sentFollows > 0) parts.push(`sent follow requests to ${sentFollows} participant(s)`);
+      if (dmsSent > 0) parts.push(`DM'd Chris Child assignments & rules to ${dmsSent} Chris Ma(s)`);
+      pushFeedItem(latestRoom, {
+        type: 'system',
+        icon: '📸',
+        text: `@${officialHandle} ${parts.join(' and ')} — check your Instagram & accept the follow request if your account is private!`
+      });
+      saveRooms(false, latestRoom.code);
+      broadcastRoomState(latestRoom);
+    }
+    if (notifyHostId) {
+      emitToPlayer(latestRoom.code, notifyHostId, 'toast', {
+        type: 'info',
+        message: result.detail
+      });
+    }
+  } else if (result.status === 'failed' && notifyHostId) {
+    emitToPlayer(latestRoom.code, notifyHostId, 'toast', {
+      type: 'error',
+      message: `IG onboarding failed: ${result.detail}`
+    });
+  } else if (result.status === 'dry_run') {
+    console.log(`[IG ONBOARD] ${result.detail}`);
+  }
 }
 
 // Bot simulation helpers for Solo / Demo mode
@@ -1070,7 +1207,9 @@ io.on('connection', (socket) => {
     saveRooms(true, r.code);
     broadcastRoomState(r);
     io.to(r.code).emit('chits_drawn_event', { roundNumber: r.roundNumber });
+    notifyChrisMasInApp(r);
     triggerBotStartupActions(r);
+    onboardRoomParticipantsOnDraw(r, r.hostId, { sendWelcomeDMs: true });
   });
 
   // Start Manual Pick Mode (Each player picks their Chris Child ONCE and keeps them till Christmas)
@@ -1106,6 +1245,7 @@ io.on('connection', (socket) => {
     saveRooms(true, r.code);
     broadcastRoomState(r);
     io.to(r.code).emit('chits_drawn_event', { roundNumber: r.roundNumber, pickMode: 'manual' });
+    onboardRoomParticipantsOnDraw(r, r.hostId, { sendWelcomeDMs: false });
   });
 
   // Player locks in their ONE-TIME Chris Child choice until Christmas
@@ -1150,6 +1290,43 @@ io.on('connection', (socket) => {
       type: 'success',
       message: `${child.name} is now locked as your Chris Child until Christmas! 🎄`
     });
+    const childHandlePart =
+      child.instagramHandle && !child.isBot ? ` (@${child.instagramHandle})` : '';
+    const dareRule =
+      DARE_COOLDOWN_HOURS > 0
+        ? `Send 1 dare every ${DARE_COOLDOWN_HOURS}h`
+        : 'Send secret dares anytime';
+    emitToPlayer(r.code, me.id, 'secret_ping', {
+      title: `Your Secret Chris Child: ${child.name} 🎭`,
+      body: `Welcome! You are Chris Ma to ${child.name}${childHandlePart}. Rules: Keep it secret until Christmas, ${dareRule}, budget: ${r.budget || 'Fun & Thoughtful'}.`
+    });
+
+    if (!me.isBot && me.instagramHandle) {
+      sendWelcomeAndRulesDM({
+        roomName: r.name,
+        roomCode: r.code,
+        budget: r.budget || 'Fun & Thoughtful',
+        maName: me.name,
+        maHandle: me.instagramHandle,
+        isBot: !!me.isBot,
+        childName: child.name,
+        childHandle: child.instagramHandle || '',
+        childIsBot: !!child.isBot,
+        cooldownHours: DARE_COOLDOWN_HOURS
+      })
+        .then((result) => {
+          if (result && result.status === 'failed') {
+            console.error(`[IG WELCOME DM ERROR] @${me.instagramHandle}:`, result.detail);
+            emitToPlayer(r.code, me.id, 'toast', {
+              type: 'error',
+              message: `Welcome IG DM failed for @${me.instagramHandle}: ${result.detail}`
+            });
+          }
+        })
+        .catch((err) => {
+          console.error(`[IG WELCOME DM ERROR] @${me.instagramHandle}:`, err.message);
+        });
+    }
   });
 
   // Mark chit as peeked
@@ -1219,6 +1396,14 @@ io.on('connection', (socket) => {
     const childId = r.assignments[socket.playerId];
     const child = findPlayer(r, childId);
     if (!ma || !child) return;
+
+    const cooldown = getDareCooldownInfo(r, ma.id);
+    if (cooldown.onCooldown) {
+      return socket.emit('toast', {
+        type: 'error',
+        message: `Daily dare cooldown active! Next dare unlocks in ${formatRemainingDuration(cooldown.remainingMs)}.`
+      });
+    }
 
     const cleanTitle = String(title || '').trim().slice(0, 180);
     if (!cleanTitle) {

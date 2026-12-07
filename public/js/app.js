@@ -350,6 +350,71 @@
     if (sEl) sEl.textContent = pad(secs);
   }
 
+  function getDareCooldownRemainingMs() {
+    const cd = roomState && roomState.dareCooldown;
+    if (!cd || !cd.nextDareAt) return 0;
+    const nextMs = new Date(cd.nextDareAt).getTime();
+    if (!Number.isFinite(nextMs)) return 0;
+    return Math.max(0, nextMs - Date.now());
+  }
+
+  function updateDareCooldownUI() {
+    const banner = document.getElementById('dare-cooldown-banner');
+    const timerEl = document.getElementById('dare-cooldown-timer');
+    const subtextEl = document.getElementById('dare-cooldown-subtext');
+    const titleInput = document.getElementById('dare-title-input');
+    const dayInput = document.getElementById('dare-day-input');
+    const xpSelect = document.getElementById('dare-xp-select');
+    const rouletteBtn = document.getElementById('btn-dare-roulette');
+    const submitBtn = document.getElementById('btn-assign-dare-submit');
+    if (!banner || !submitBtn) return;
+
+    const remainingMs = getDareCooldownRemainingMs();
+    const locked = remainingMs > 0;
+
+    banner.classList.toggle('hidden', !locked);
+
+    if (titleInput) titleInput.disabled = locked;
+    if (dayInput) dayInput.disabled = locked;
+    if (xpSelect) xpSelect.disabled = locked;
+    if (rouletteBtn) {
+      rouletteBtn.disabled = locked;
+      rouletteBtn.classList.toggle('opacity-50', locked);
+      rouletteBtn.classList.toggle('cursor-not-allowed', locked);
+    }
+
+    submitBtn.disabled = locked;
+    submitBtn.classList.toggle('opacity-50', locked);
+    submitBtn.classList.toggle('cursor-not-allowed', locked);
+
+    if (locked) {
+      const totalSecs = Math.ceil(remainingMs / 1000);
+      const hrs = Math.floor(totalSecs / 3600);
+      const mins = Math.floor((totalSecs % 3600) / 60);
+      const secs = totalSecs % 60;
+      const pad = (n) => String(n).padStart(2, '0');
+      const formatted = `${pad(hrs)}h : ${pad(mins)}m : ${pad(secs)}s`;
+      if (timerEl) timerEl.textContent = formatted;
+      if (subtextEl && roomState?.dareCooldown?.nextDareAt) {
+        const unlockDate = new Date(roomState.dareCooldown.nextDareAt);
+        const timeStr = unlockDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        const sameDay = unlockDate.toDateString() === new Date().toDateString();
+        subtextEl.textContent = `1 dare per day · Unlocks ${sameDay ? 'today' : 'tomorrow'} at ${timeStr}`;
+      }
+      submitBtn.dataset.cooldownLocked = '1';
+      submitBtn.textContent = `⏳ Next Dare Unlocks in ${pad(hrs)}h ${pad(mins)}m ${pad(secs)}s`;
+    } else if (submitBtn.dataset.cooldownLocked === '1') {
+      submitBtn.dataset.cooldownLocked = '0';
+      submitBtn.textContent = 'Send Secret Dare Anonymously 🎭';
+      if (dayInput && document.activeElement !== dayInput && roomState?.seasonStartedAt) {
+        const daysElapsed = Math.max(1, Math.floor((Date.now() - new Date(roomState.seasonStartedAt).getTime()) / (1000 * 60 * 60 * 24)) + 1);
+        if (/^Day \d+ Dare$/i.test(dayInput.value.trim()) || !dayInput.value.trim()) {
+          dayInput.value = `Day ${daysElapsed} Dare`;
+        }
+      }
+    }
+  }
+
   function showAuthScreen() {
     document.documentElement.classList.remove('is-authenticated');
     document.getElementById('login-screen').classList.remove('hidden');
@@ -662,6 +727,7 @@
   };
 
   window.rollRandomDare = function () {
+    if (getDareCooldownRemainingMs() > 0) return;
     const input = document.getElementById('dare-title-input');
     if (!input) return;
     const pick = DARE_ROULETTE[Math.floor(Math.random() * DARE_ROULETTE.length)];
@@ -1030,10 +1096,26 @@
     if (bannerTxt) {
       const targetText = child.instagramHandle ? `@${child.instagramHandle}` : 'their Instagram';
       if (igInfo.configured && igInfo.mode !== 'dry_run') {
-        bannerTxt.innerHTML = `Live Instagram DM active: dares are sent to <strong>${escapeHtml(targetText)}</strong> from <strong>@${escapeHtml(igInfo.officialHandle)}</strong> (${escapeHtml(igInfo.mode)}).`;
+        bannerTxt.innerHTML = `Live Instagram DM active: dares are sent to <strong>${escapeHtml(targetText)}</strong> from <strong>@${escapeHtml(igInfo.officialHandle)}</strong> (${escapeHtml(igInfo.mode)}). Private accounts: accept the follow request from <strong>@${escapeHtml(igInfo.officialHandle)}</strong>!`;
       } else {
         bannerTxt.innerHTML = `Instagram DM Preview Mode: dares queue for <strong>${escapeHtml(targetText)}</strong> from <strong>@${escapeHtml(igInfo.officialHandle)}</strong> (add IG credentials in <code>.env</code> to send live DMs).`;
       }
+    }
+
+    updateDareCooldownUI();
+
+    const rulesBudgetEl = document.getElementById('chris-ma-rules-budget');
+    if (rulesBudgetEl) {
+      rulesBudgetEl.textContent = `Budget: ${roomState.budget || 'Fun & Thoughtful'}`;
+    }
+    const rulesSummaryEl = document.getElementById('chris-ma-rules-summary');
+    if (rulesSummaryEl) {
+      const childHandleLabel = child.instagramHandle && !child.isBot ? ` (@${child.instagramHandle})` : '';
+      const cooldownHours = roomState.dareCooldownHours ?? 24;
+      const cooldownRule = cooldownHours > 0
+        ? `assign 1 secret dare every ${cooldownHours}h`
+        : 'assign secret dares';
+      rulesSummaryEl.innerHTML = `Welcome, Secret Chris Ma! Your assigned Chris Child is <strong class="text-emerald-300">${escapeHtml(child.name)}${escapeHtml(childHandleLabel)}</strong>. Rules: keep it 100% secret until Christmas, ${cooldownRule} (sent anonymously from <strong>@${escapeHtml(igInfo.officialHandle)}</strong>), drop clues in Secret Chat, and accept <strong>@${escapeHtml(igInfo.officialHandle)}</strong>'s follow request on private Instagram accounts.`;
     }
 
     const w = child.wishlist || {};
@@ -1427,6 +1509,10 @@
     document.getElementById('assign-dare-form').addEventListener('submit', (e) => {
       e.preventDefault();
       if (!socket) return;
+      if (getDareCooldownRemainingMs() > 0) {
+        showToast('Daily dare cooldown is active — wait until the timer resets!', 'error');
+        return;
+      }
       const titleInput = document.getElementById('dare-title-input');
       const dayInput = document.getElementById('dare-day-input');
       const xpSelect = document.getElementById('dare-xp-select');
@@ -1519,7 +1605,10 @@
     initBackgroundCanvas();
     updateSoundIcon();
     updateChristmasTimers();
-    setInterval(updateChristmasTimers, 1000);
+    setInterval(() => {
+      updateChristmasTimers();
+      updateDareCooldownUI();
+    }, 1000);
     bindForms();
 
     const params = new URLSearchParams(window.location.search);

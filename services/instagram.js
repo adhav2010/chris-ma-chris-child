@@ -24,7 +24,12 @@ function getInstagramStatus() {
   if (mode === 'graph_api') {
     configured = Boolean(process.env.IG_GRAPH_ACCESS_TOKEN && process.env.IG_GRAPH_PAGE_ID);
   } else if (mode === 'instagrapi') {
-    configured = Boolean(process.env.IG_USERNAME && process.env.IG_PASSWORD);
+    configured = Boolean(
+      (process.env.IG_USERNAME && process.env.IG_PASSWORD) ||
+        process.env.IG_SESSION_B64 ||
+        process.env.IG_SESSION_JSON ||
+        process.env.IG_SESSION_ID
+    );
   }
 
   return {
@@ -46,6 +51,48 @@ function formatDareDM({ roomName, roomCode, childName, childHandle, dareTitle, d
     '',
     '👉 Complete it and submit your proof in ChrisMaVerse to claim your XP!',
     '🤫 Do not ask me who your Chris Ma is... my lips are sealed!'
+  ].join('\n');
+}
+
+function formatWelcomeAndRulesDM({
+  roomName,
+  roomCode,
+  budget,
+  maName,
+  maHandle,
+  childName,
+  childHandle,
+  childIsBot,
+  cooldownHours
+}) {
+  const { officialHandle } = getInstagramStatus();
+  const cleanChildHandle = normalizeInstagramHandle(childHandle);
+  const childLine =
+    cleanChildHandle && !childIsBot && !cleanChildHandle.endsWith('.demo')
+      ? `👉 ${childName} (@${cleanChildHandle})`
+      : `👉 ${childName}`;
+  const dareRule =
+    cooldownHours > 0
+      ? `1. Assign 1 secret dare per ${cooldownHours}h in ChrisMaVerse — I'll DM it to your Chris Child anonymously!`
+      : `1. Assign secret dares in ChrisMaVerse — I'll DM them to your Chris Child anonymously!`;
+
+  return [
+    '🎄✨ WELCOME TO CHRISMAVERSE! ✨🎄',
+    '',
+    `Hey @${maHandle} (${maName})! Chits are drawn in "${roomName}" (${roomCode})!`,
+    '',
+    '🎭 YOUR SECRET CHRIS CHILD:',
+    childLine,
+    '🤫 Keep this 100% SECRET until the Christmas Grand Reveal!',
+    '',
+    '📜 CHRIS MA & CHRIS CHILD RULES:',
+    dareRule,
+    '2. Drop clues in the Secret Chat ("My Chris Child") without revealing yourself.',
+    '3. Complete dares sent by YOUR Secret Chris Ma & submit proof in the app to earn XP.',
+    `4. Gift Budget / Rule: ${budget || 'Fun & Thoughtful'}`,
+    `5. Accept @${officialHandle}'s follow request & keep DMs open so dare DMs arrive directly!`,
+    '',
+    '🎁 Have a magical Christmas season!'
   ].join('\n');
 }
 
@@ -110,47 +157,178 @@ async function sendViaGraphApi(targetHandle, messageText) {
   return { ok: true, detail: `Sent via Meta Graph API to @${targetHandle}` };
 }
 
-function sendViaInstagrapi(targetHandle, messageText) {
-  return new Promise((resolve, reject) => {
-    const pyBin = process.env.IG_PYTHON_BIN || 'python3';
-    const scriptPath = path.join(__dirname, '..', 'scripts', 'send_ig_dm.py');
+let instagrapiQueue = Promise.resolve();
 
-    const child = spawn(pyBin, [scriptPath, '--to', targetHandle, '--message', messageText], {
-      cwd: path.join(__dirname, '..'),
-      env: process.env
-    });
+function runInstagrapiScript(scriptName, args, stdinPayload = null) {
+  const execTask = () =>
+    new Promise((resolve, reject) => {
+      const pyBin = process.env.IG_PYTHON_BIN || 'python3';
+      const scriptPath = path.join(__dirname, '..', 'scripts', scriptName);
 
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (d) => { stdout += d.toString(); });
-    child.stderr.on('data', (d) => { stderr += d.toString(); });
+      const child = spawn(pyBin, [scriptPath, ...args], {
+        cwd: path.join(__dirname, '..'),
+        env: process.env
+      });
 
-    child.on('error', (err) => reject(err));
-    child.on('close', (code) => {
-      if (code === 0) {
-        resolve({ ok: true, detail: stdout.trim() || `Sent via @${getInstagramStatus().officialHandle} to @${targetHandle}` });
-      } else {
-        reject(new Error(stderr.trim() || `instagrapi exited with code ${code}`));
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d.toString(); });
+      child.stderr.on('data', (d) => { stderr += d.toString(); });
+
+      child.on('error', (err) => reject(err));
+      child.on('close', (code) => {
+        if (code === 0) {
+          resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
+        } else {
+          reject(new Error(stderr.trim() || `instagrapi exited with code ${code}`));
+        }
+      });
+
+      if (stdinPayload !== null && stdinPayload !== undefined) {
+        child.stdin.write(stdinPayload);
+        child.stdin.end();
       }
     });
-  });
+
+  // Serialize instagrapi runs so session file and IG login are never raced
+  const queued = instagrapiQueue.then(execTask, execTask);
+  instagrapiQueue = queued.catch(() => {});
+  return queued;
 }
 
-async function sendDareDM({ roomName, roomCode, childName, childHandle, isBot, dareTitle, dayLabel, xpReward }) {
-  const cleanHandle = normalizeInstagramHandle(childHandle);
-  if (!cleanHandle) {
-    return { status: 'skipped', detail: 'Chris Child has not added an Instagram handle.' };
+async function sendViaInstagrapi(targetHandle, messageText) {
+  const { stdout } = await runInstagrapiScript('send_ig_dm.py', [
+    '--to',
+    targetHandle,
+    '--message',
+    messageText
+  ]);
+  return {
+    ok: true,
+    detail: stdout || `Sent via @${getInstagramStatus().officialHandle} to @${targetHandle}`
+  };
+}
+
+async function onboardParticipantsOnDraw(participants) {
+  const tasks = [];
+  const seen = new Set();
+
+  for (const p of participants || []) {
+    if (p.isBot) continue;
+    const cleanHandle = normalizeInstagramHandle(p.maHandle);
+    if (!cleanHandle || cleanHandle.endsWith('.demo') || !isValidInstagramHandle(cleanHandle)) continue;
+    if (seen.has(cleanHandle)) continue;
+    seen.add(cleanHandle);
+
+    const message = p.childName
+      ? formatWelcomeAndRulesDM({
+          roomName: p.roomName,
+          roomCode: p.roomCode,
+          budget: p.budget,
+          maName: p.maName,
+          maHandle: cleanHandle,
+          childName: p.childName,
+          childHandle: p.childHandle,
+          childIsBot: !!p.childIsBot,
+          cooldownHours: p.cooldownHours
+        })
+      : '';
+
+    tasks.push({ username: cleanHandle, message });
   }
 
-  const messageText = formatDareDM({
-    roomName,
-    roomCode,
-    childName,
-    childHandle: cleanHandle,
-    dareTitle,
-    dayLabel,
-    xpReward
-  });
+  if (tasks.length === 0) {
+    return {
+      status: 'skipped',
+      detail: 'No live participant Instagram handles to onboard.',
+      summary: { followedOrRequested: 0, alreadyConnected: 0, followFailed: 0, failed: 0, dmsSent: 0, dmsFailed: 0 },
+      results: []
+    };
+  }
+
+  const { mode, configured, officialHandle } = getInstagramStatus();
+
+  if (mode === 'dry_run' || !configured) {
+    const withDmCount = tasks.filter((t) => t.message).length;
+    console.log(
+      `[IG DRY-RUN] Would auto-follow ${tasks.length} participant(s) (and send ${withDmCount} welcome DM(s)) from @${officialHandle}: ${tasks.map((t) => '@' + t.username).join(', ')}`
+    );
+    return {
+      status: 'dry_run',
+      detail: `Dry-Run: would follow ${tasks.length} participant(s) and send ${withDmCount} welcome DM(s) from @${officialHandle}.`,
+      summary: { followedOrRequested: tasks.length, alreadyConnected: 0, followFailed: 0, failed: 0, dmsSent: withDmCount, dmsFailed: 0 },
+      results: tasks.map((t) => ({ username: t.username, status: 'dry_run', dmStatus: t.message ? 'dry_run' : undefined }))
+    };
+  }
+
+  if (mode === 'graph_api') {
+    return {
+      status: 'unsupported',
+      detail: 'Meta Graph API does not support auto-following accounts or cold-DMing participants.',
+      summary: { followedOrRequested: 0, alreadyConnected: 0, followFailed: 0, failed: 0, dmsSent: 0, dmsFailed: 0 },
+      results: []
+    };
+  }
+
+  if (mode !== 'instagrapi') {
+    return {
+      status: 'dry_run',
+      detail: `Unknown IG_MODE "${mode}"`,
+      summary: { followedOrRequested: 0, alreadyConnected: 0, followFailed: 0, failed: 0, dmsSent: 0, dmsFailed: 0 },
+      results: []
+    };
+  }
+
+  try {
+    const { stdout } = await runInstagrapiScript('follow_ig_users.py', ['--tasks-stdin'], JSON.stringify(tasks));
+    let parsed = {
+      results: [],
+      summary: { followedOrRequested: 0, alreadyConnected: 0, followFailed: 0, failed: 0, dmsSent: 0, dmsFailed: 0 }
+    };
+    if (stdout) {
+      try {
+        parsed = JSON.parse(stdout);
+      } catch {
+        const lastLine = stdout.split(/\r?\n/).filter(Boolean).pop();
+        if (lastLine) {
+          try {
+            parsed = JSON.parse(lastLine);
+          } catch {
+            // Keep default parsed object if stdout wasn't valid JSON
+          }
+        }
+      }
+    }
+    const s = parsed.summary || {};
+    const dmPart = tasks.some((t) => t.message)
+      ? ` | Welcome DMs: ${s.dmsSent || 0} sent, ${s.dmsFailed || 0} failed`
+      : '';
+    return {
+      status: 'done',
+      summary: s,
+      results: parsed.results || [],
+      detail: `@${officialHandle} follow check: ${s.followedOrRequested || 0} requested, ${s.alreadyConnected || 0} already connected, ${s.followFailed || 0} failed${dmPart}.`
+    };
+  } catch (err) {
+    console.error('[IG ONBOARD ERROR]:', err.message);
+    return {
+      status: 'failed',
+      detail: err.message,
+      summary: { followedOrRequested: 0, alreadyConnected: 0, followFailed: tasks.length, failed: tasks.length, dmsSent: 0, dmsFailed: 0 },
+      results: []
+    };
+  }
+}
+
+async function autoFollowParticipants(handles) {
+  return onboardParticipantsOnDraw((handles || []).map((maHandle) => ({ maHandle })));
+}
+
+async function sendMessageDM({ targetHandle, isBot, messageText }) {
+  const cleanHandle = normalizeInstagramHandle(targetHandle);
+  if (!cleanHandle) {
+    return { status: 'skipped', detail: 'Player has not added an Instagram handle.' };
+  }
 
   if (isBot || cleanHandle.endsWith('.demo')) {
     return {
@@ -187,9 +365,59 @@ async function sendDareDM({ roomName, roomCode, childName, childHandle, isBot, d
   }
 }
 
+async function sendDareDM({ roomName, roomCode, childName, childHandle, isBot, dareTitle, dayLabel, xpReward }) {
+  const cleanHandle = normalizeInstagramHandle(childHandle);
+  if (!cleanHandle) {
+    return { status: 'skipped', detail: 'Chris Child has not added an Instagram handle.' };
+  }
+  const messageText = formatDareDM({
+    roomName,
+    roomCode,
+    childName,
+    childHandle: cleanHandle,
+    dareTitle,
+    dayLabel,
+    xpReward
+  });
+  return sendMessageDM({ targetHandle: cleanHandle, isBot, messageText });
+}
+
+async function sendWelcomeAndRulesDM({
+  roomName,
+  roomCode,
+  budget,
+  maName,
+  maHandle,
+  isBot,
+  childName,
+  childHandle,
+  childIsBot,
+  cooldownHours
+}) {
+  const cleanHandle = normalizeInstagramHandle(maHandle);
+  if (!cleanHandle) {
+    return { status: 'skipped', detail: 'Chris Ma has not added an Instagram handle.' };
+  }
+  const messageText = formatWelcomeAndRulesDM({
+    roomName,
+    roomCode,
+    budget,
+    maName,
+    maHandle: cleanHandle,
+    childName,
+    childHandle,
+    childIsBot,
+    cooldownHours
+  });
+  return sendMessageDM({ targetHandle: cleanHandle, isBot, messageText });
+}
+
 module.exports = {
   normalizeInstagramHandle,
   isValidInstagramHandle,
   getInstagramStatus,
-  sendDareDM
+  sendDareDM,
+  sendWelcomeAndRulesDM,
+  onboardParticipantsOnDraw,
+  autoFollowParticipants
 };

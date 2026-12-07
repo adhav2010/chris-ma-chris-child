@@ -605,6 +605,20 @@
             <div id="my-child-wishlist-badges" class="flex flex-wrap gap-2"></div>
           </div>
 
+          <!-- Chris Ma Welcome & Rules Card -->
+          <div id="chris-ma-rules-box" class="glass-panel rounded-3xl p-4 sm:p-5 border border-amber-500/25 bg-amber-950/15">
+            <div class="flex items-center justify-between gap-2 mb-2 flex-wrap">
+              <div class="text-xs font-black uppercase tracking-wider text-amber-300 flex items-center gap-2">
+                <i class="fa-solid fa-scroll"></i>
+                <span>Chris Ma Mission &amp; Rules</span>
+              </div>
+              <span id="chris-ma-rules-budget" class="text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-200">Budget: —</span>
+            </div>
+            <p id="chris-ma-rules-summary" class="text-xs text-slate-200 leading-relaxed">
+              Keep your identity 100% secret until the Grand Reveal, send 1 dare per day (delivered anonymously via Instagram DM), drop clues in Secret Chat, and accept our Instagram follow request so your own DMs arrive directly!
+            </p>
+          </div>
+
           <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
             <!-- Left: Dare Forge + Assigned Tasks -->
             <div class="lg:col-span-7 space-y-6">
@@ -615,7 +629,7 @@
                     <i class="fa-solid fa-bolt text-amber-400"></i>
                     Assign a Secret Dare / Task
                   </h3>
-                  <button type="button" onclick="rollRandomDare()" class="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-bold transition flex items-center gap-1.5">
+                  <button id="btn-dare-roulette" type="button" onclick="rollRandomDare()" class="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-bold transition flex items-center gap-1.5">
                     <i class="fa-solid fa-dice"></i>
                     <span>Dare Roulette</span>
                   </button>
@@ -623,6 +637,17 @@
                 <div id="ig-dispatch-banner" class="mb-3.5 px-3.5 py-2 rounded-xl bg-pink-950/40 border border-pink-500/30 text-[11px] text-pink-200 flex items-center gap-2">
                   <i class="fa-brands fa-instagram text-pink-400 text-sm"></i>
                   <span id="ig-dispatch-banner-text">Dares are automatically DM'd from @chrismachrischild</span>
+                </div>
+
+                <div id="dare-cooldown-banner" class="hidden mb-3.5 px-4 py-3 rounded-2xl bg-amber-950/40 border border-amber-500/40 text-xs text-amber-200 flex items-center justify-between gap-3">
+                  <div class="flex items-center gap-2.5 min-w-0">
+                    <i class="fa-solid fa-hourglass-half text-amber-400 text-sm shrink-0"></i>
+                    <div class="min-w-0">
+                      <div class="font-bold text-amber-100">Daily Dare Cooldown Active</div>
+                      <div id="dare-cooldown-subtext" class="text-[11px] text-amber-200/80">Next dare unlocks soon</div>
+                    </div>
+                  </div>
+                  <div id="dare-cooldown-timer" class="font-mono font-black text-sm text-amber-300 whitespace-nowrap shrink-0">00h : 00m : 00s</div>
                 </div>
 
                 <form id="assign-dare-form" class="space-y-3">
@@ -645,7 +670,7 @@
                     </div>
                   </div>
 
-                  <button type="submit" class="w-full py-3 rounded-2xl btn-glow-festive text-white text-xs font-black tracking-wide transition shadow-lg">
+                  <button id="btn-assign-dare-submit" type="submit" class="w-full py-3 rounded-2xl btn-glow-festive text-white text-xs font-black tracking-wide transition shadow-lg">
                     Send Secret Dare Anonymously 🎭
                   </button>
                 </form>

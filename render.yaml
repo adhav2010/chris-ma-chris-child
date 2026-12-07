@@ -21,5 +21,9 @@ services:
         sync: false
       - key: IG_PASSWORD
         sync: false
+      - key: IG_2FA_SECRET
+        sync: false
+      - key: IG_SESSION_B64
+        sync: false
       - key: DATABASE_URL
         sync: false
