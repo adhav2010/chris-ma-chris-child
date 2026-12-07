@@ -14,6 +14,7 @@ const {
   isValidInstagramHandle,
   getInstagramStatus,
   sendDareDM,
+  sendDareCompletedDM,
   sendWelcomeAndRulesDM,
   formatMaDareReminderDM,
   formatChildDareReminderDM,
@@ -647,6 +648,45 @@ function buildClientState(room, viewerId) {
               lastReminderRunAt: room.lastReminderRunAt || null,
               lastReminderSummary: room.lastReminderSummary || null
             };
+          })()
+        : null,
+    hostVerificationQueue:
+      room.phase === 'playing' && viewer && viewer.id === room.hostId
+        ? (() => {
+            // Strictly strip maId so Host never learns who any player's Chris Ma is!
+            const toHostItem = (t) => {
+              const child = findPlayer(room, t.childId);
+              return {
+                id: t.id,
+                childId: t.childId,
+                childName: child ? child.name : 'Chris Child',
+                childAvatar: child ? child.avatar : '🎁',
+                childInstagramHandle: child ? child.instagramHandle || '' : '',
+                childIsBot: child ? !!child.isBot : false,
+                title: t.title,
+                dayLabel: t.dayLabel,
+                xpReward: t.xpReward,
+                status: t.status,
+                proofNote: t.proofNote || '',
+                maFeedback: t.maFeedback || '',
+                completionIgStatus: t.completionIgStatus || '',
+                completionIgTargetHandle: t.completionIgTargetHandle || '',
+                completionIgDetail: t.completionIgDetail || '',
+                verifiedAt: t.verifiedAt || null,
+                createdAt: t.createdAt,
+                updatedAt: t.updatedAt
+              };
+            };
+            const pending = (room.tasks || [])
+              .filter((t) => t.status === 'submitted')
+              .sort((a, b) => new Date(b.updatedAt || b.createdAt).getTime() - new Date(a.updatedAt || a.createdAt).getTime())
+              .map(toHostItem);
+            const recentlyVerified = (room.tasks || [])
+              .filter((t) => t.status === 'approved' && t.verifiedByHost)
+              .sort((a, b) => new Date(b.verifiedAt || b.updatedAt).getTime() - new Date(a.verifiedAt || a.updatedAt).getTime())
+              .slice(0, 5)
+              .map(toHostItem);
+            return { pending, recentlyVerified };
           })()
         : null,
     myChrisMaRevealed: room.phase === 'revealed' && myMaId ? findPlayer(room, myMaId) : null,
@@ -1807,6 +1847,62 @@ io.on('connection', (socket) => {
     }
   }
 
+  async function dispatchDareCompletedInstagramDM(roomObj, childPlayer, dareObj, notifyHostId) {
+    dareObj.completionIgStatus = 'sending';
+    dareObj.completionIgTargetHandle = childPlayer.instagramHandle || '';
+    dareObj.completionIgDetail =
+      'Sending completion Instagram DM from @' + getInstagramStatus().officialHandle + '...';
+    saveRooms(false, roomObj.code);
+    broadcastRoomState(roomObj);
+
+    const result = await sendDareCompletedDM({
+      roomName: roomObj.name,
+      roomCode: roomObj.code,
+      childName: childPlayer.name,
+      childHandle: childPlayer.instagramHandle,
+      isBot: !!childPlayer.isBot,
+      dareTitle: dareObj.title,
+      dayLabel: dareObj.dayLabel,
+      xpReward: dareObj.xpReward,
+      hostFeedback: dareObj.maFeedback || ''
+    });
+
+    const latestRoom = rooms.get(roomObj.code);
+    if (!latestRoom) return;
+    const targetDare = (latestRoom.tasks || []).find((t) => t.id === dareObj.id);
+    if (!targetDare) return;
+
+    targetDare.completionIgStatus = result.status;
+    targetDare.completionIgDetail = result.detail;
+    targetDare.completionIgTargetHandle = childPlayer.instagramHandle || '';
+    saveRooms(false, latestRoom.code);
+    broadcastRoomState(latestRoom);
+
+    if (notifyHostId) {
+      if (result.status === 'sent') {
+        emitToPlayer(latestRoom.code, notifyHostId, 'toast', {
+          type: 'success',
+          message: `Completion DM sent from @${getInstagramStatus().officialHandle} to @${childPlayer.instagramHandle}! 🎉`
+        });
+      } else if (result.status === 'failed') {
+        emitToPlayer(latestRoom.code, notifyHostId, 'toast', {
+          type: 'error',
+          message: `Completion IG DM failed for @${childPlayer.instagramHandle}: ${result.detail}`
+        });
+      } else if (result.status === 'dry_run') {
+        emitToPlayer(latestRoom.code, notifyHostId, 'toast', {
+          type: 'info',
+          message: `Dare verified! Completion DM previewed for @${childPlayer.instagramHandle || childPlayer.name}.`
+        });
+      } else if (result.status === 'skipped') {
+        emitToPlayer(latestRoom.code, notifyHostId, 'toast', {
+          type: 'info',
+          message: `Dare verified! (${result.detail})`
+        });
+      }
+    }
+  }
+
   // Chris Ma assigns a Secret Dare to their Chris Child
   socket.on('assign_dare', ({ title, dayLabel, xpReward }) => {
     const r = rooms.get(socket.roomCode);
@@ -1900,6 +1996,17 @@ io.on('connection', (socket) => {
     dispatchDareInstagramDM(r, child, task, socket.playerId);
   });
 
+  // Host retries completion Instagram DM for a verified dare
+  socket.on('retry_completion_ig_dm', ({ taskId }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing' || r.hostId !== socket.playerId) return;
+    const task = r.tasks.find((t) => t.id === taskId && t.status === 'approved');
+    if (!task) return;
+    const child = findPlayer(r, task.childId);
+    if (!child) return;
+    dispatchDareCompletedInstagramDM(r, child, task, socket.playerId);
+  });
+
   // Resend Welcome & Chris Child assignment DM to the requesting player
   socket.on('resend_my_welcome_dm', () => {
     const r = rooms.get(socket.roomCode);
@@ -1975,14 +2082,15 @@ io.on('connection', (socket) => {
     dispatchRoomDareReminders(r, { target: cleanTarget, source: 'manual', notifyHostId: r.hostId });
   });
 
-  // Chris Child submits dare completion
+  // Chris Child submits dare completion (waits for Host verification)
   socket.on('submit_dare', ({ taskId, proofNote }) => {
     const r = rooms.get(socket.roomCode);
     if (!r || r.phase !== 'playing') return;
     const task = r.tasks.find((t) => t.id === taskId && t.childId === socket.playerId);
-    if (!task) return;
+    if (!task || task.status !== 'pending') return;
 
     const child = findPlayer(r, socket.playerId);
+    if (!child) return;
     task.status = 'submitted';
     task.proofNote = String(proofNote || 'Completed! 🎉').trim().slice(0, 180);
     task.updatedAt = new Date().toISOString();
@@ -1990,87 +2098,101 @@ io.on('connection', (socket) => {
     pushFeedItem(r, {
       type: 'dare_submitted',
       icon: '⚡',
-      text: `${child.avatar} ${child.name} says they completed their "${task.dayLabel}" dare!`
+      text: `${child.avatar} ${child.name} says they completed their "${task.dayLabel}" dare! (Waiting for Host verification)`
     });
 
     saveRooms(false, r.code);
     broadcastRoomState(r);
-    emitToPlayer(r.code, task.maId, 'secret_ping', {
-      title: `${child.name} submitted their dare! ✅`,
-      body: task.proofNote
+    socket.emit('toast', {
+      type: 'info',
+      message: 'Submitted! Waiting for the Host to verify your dare completion. 🔍'
     });
 
-    // Auto-approve if Chris Ma is a demo bot
-    const ma = findPlayer(r, task.maId);
-    if (ma && ma.isBot) {
-      setTimeout(() => {
-        const cur = rooms.get(r.code);
-        if (!cur || cur.phase !== 'playing') return;
-        const t = cur.tasks.find((x) => x.id === task.id);
-        const c = findPlayer(cur, task.childId);
-        if (!t || t.status !== 'submitted' || !c) return;
-        t.status = 'approved';
-        t.maFeedback = 'Nailed it!! Certified legendary Chris Child 🌟';
-        t.updatedAt = new Date().toISOString();
-        c.daresCompleted = (c.daresCompleted || 0) + 1;
-        c.xp = (c.xp || 0) + t.xpReward;
-        pushFeedItem(cur, {
-          type: 'dare_approved',
-          icon: '🏆',
-          text: `${c.avatar} ${c.name}'s Chris Ma approved their dare (+${t.xpReward} XP)!`
-        });
-        saveRooms(false, cur.code);
-        broadcastRoomState(cur);
-        emitToPlayer(cur.code, c.id, 'secret_ping', {
-          title: `Dare Approved! +${t.xpReward} XP 🏆`,
-          body: t.maFeedback
-        });
-      }, 1800);
+    emitToPlayer(r.code, r.hostId, 'secret_ping', {
+      title: `Host Verification Needed: ${child.name} 🔍`,
+      body: `"${task.title}" — Proof: ${task.proofNote}`
+    });
+    if (task.maId && task.maId !== r.hostId) {
+      emitToPlayer(r.code, task.maId, 'secret_ping', {
+        title: `${child.name} submitted their dare! ✅`,
+        body: `${task.proofNote} (Waiting for Host verification)`
+      });
     }
   });
 
-  // Chris Ma approves or sends back a dare
-  socket.on('review_dare', ({ taskId, decision, feedback }) => {
-    const r = rooms.get(socket.roomCode);
-    if (!r || r.phase !== 'playing') return;
-    const task = r.tasks.find((t) => t.id === taskId && t.maId === socket.playerId);
+  function processHostDareVerification(r, { taskId, decision, feedback }) {
+    const task = r.tasks.find((t) => t.id === taskId);
     if (!task) return;
 
     const child = findPlayer(r, task.childId);
     const ma = findPlayer(r, task.maId);
-    if (!child || !ma) return;
+    if (!child) return;
 
-    if (decision === 'approve' && task.status !== 'approved') {
+    if (decision === 'approve') {
+      if (task.status !== 'submitted') return;
       task.status = 'approved';
-      task.maFeedback = String(feedback || 'Awesome job! 🎉').trim().slice(0, 140);
+      task.verifiedByHost = true;
+      task.verifiedAt = new Date().toISOString();
+      task.maFeedback = String(feedback || 'Verified by Host! Dare completed successfully! 🎉')
+        .trim()
+        .slice(0, 140);
       task.updatedAt = new Date().toISOString();
       child.daresCompleted = (child.daresCompleted || 0) + 1;
       child.xp = (child.xp || 0) + task.xpReward;
-      ma.xp = (ma.xp || 0) + 15;
+      if (ma) {
+        ma.xp = (ma.xp || 0) + 15;
+      }
 
       pushFeedItem(r, {
         type: 'dare_approved',
         icon: '🏆',
-        text: `${child.avatar} ${child.name}'s Chris Ma approved their dare (+${task.xpReward} XP)!`
+        text: `${child.avatar} ${child.name}'s dare was verified by the Host (+${task.xpReward} XP)!`
       });
 
       emitToPlayer(r.code, child.id, 'secret_ping', {
-        title: `Dare Approved! +${task.xpReward} XP 🏆`,
+        title: `Dare Verified & Completed! +${task.xpReward} XP 🏆`,
         body: task.maFeedback
       });
+
+      saveRooms(false, r.code);
+      broadcastRoomState(r);
+      dispatchDareCompletedInstagramDM(r, child, task, r.hostId);
     } else if (decision === 'retry') {
+      if (task.status !== 'submitted') return;
       task.status = 'pending';
-      task.maFeedback = String(feedback || 'Nice try 😄 Do it properly for the XP!').trim().slice(0, 140);
+      task.maFeedback = String(feedback || 'Host needs clearer proof — try again! 😄')
+        .trim()
+        .slice(0, 140);
       task.updatedAt = new Date().toISOString();
 
       emitToPlayer(r.code, child.id, 'secret_ping', {
-        title: 'Your Chris Ma wants another try! 😄',
+        title: 'Host sent your dare back for another try 😄',
         body: task.maFeedback
       });
-    }
 
-    saveRooms(false, r.code);
-    broadcastRoomState(r);
+      saveRooms(false, r.code);
+      broadcastRoomState(r);
+    }
+  }
+
+  // Host verifies or sends back a submitted dare (and triggers completion DM on approval)
+  socket.on('host_verify_dare', ({ taskId, decision, feedback }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+    if (r.hostId !== socket.playerId) {
+      return socket.emit('toast', { type: 'error', message: 'Only the room host can verify dare completions!' });
+    }
+    processHostDareVerification(r, { taskId, decision, feedback });
+  });
+
+  // Legacy review_dare routed through Host-only verification
+  socket.on('review_dare', ({ taskId, decision, feedback }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+    if (r.hostId !== socket.playerId) {
+      return socket.emit('toast', { type: 'error', message: 'Only the room host can verify dare completions!' });
+    }
+    processHostDareVerification(r, { taskId, decision, feedback });
   });
 
   // Anonymous 2-way Secret Messaging (Ma <-> Child)

@@ -54,6 +54,35 @@ function formatDareDM({ roomName, roomCode, childName, childHandle, dareTitle, d
   ].join('\n');
 }
 
+function formatDareCompletedDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  dareTitle,
+  dayLabel,
+  xpReward,
+  hostFeedback
+}) {
+  const lines = [
+    '🎄🏆 DARE COMPLETED SUCCESSFULLY! 🏆🎄',
+    '',
+    `Hey @${childHandle} (${childName})!`,
+    `Awesome job! The Host has verified your dare in "${roomName}" (${roomCode}) — your dare is completed successfully!`,
+    '',
+    `✅ VERIFIED DARE (${dayLabel} · +${xpReward} XP):`,
+    `"${dareTitle}"`
+  ];
+  if (hostFeedback) {
+    lines.push('', `💬 Host Note: "${hostFeedback}"`);
+  }
+  lines.push(
+    '',
+    `🎁 You earned +${xpReward} XP! Keep playing until the Christmas Grand Reveal!`
+  );
+  return lines.join('\n');
+}
+
 function formatWelcomeAndRulesDM({
   roomName,
   roomCode,
@@ -444,6 +473,34 @@ async function sendDareDM({ roomName, roomCode, childName, childHandle, isBot, d
   return sendMessageDM({ targetHandle: cleanHandle, isBot, messageText });
 }
 
+async function sendDareCompletedDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  isBot,
+  dareTitle,
+  dayLabel,
+  xpReward,
+  hostFeedback
+}) {
+  const cleanHandle = normalizeInstagramHandle(childHandle);
+  if (!cleanHandle) {
+    return { status: 'skipped', detail: 'Chris Child has not added an Instagram handle.' };
+  }
+  const messageText = formatDareCompletedDM({
+    roomName,
+    roomCode,
+    childName,
+    childHandle: cleanHandle,
+    dareTitle,
+    dayLabel,
+    xpReward,
+    hostFeedback
+  });
+  return sendMessageDM({ targetHandle: cleanHandle, isBot, messageText });
+}
+
 async function sendWelcomeAndRulesDM({
   roomName,
   roomCode,
@@ -597,9 +654,11 @@ module.exports = {
   isValidInstagramHandle,
   getInstagramStatus,
   sendDareDM,
+  sendDareCompletedDM,
   sendWelcomeAndRulesDM,
   formatMaDareReminderDM,
   formatChildDareReminderDM,
+  formatDareCompletedDM,
   sendBulkReminderDMs,
   onboardParticipantsOnDraw,
   autoFollowParticipants

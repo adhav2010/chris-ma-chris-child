@@ -743,11 +743,25 @@
     playSound('win');
   };
 
+  window.hostVerifyDare = function (taskId, decision) {
+    if (!socket || !roomState || !roomState.me?.isHost) return;
+    const fbEl = document.getElementById(`host-verify-note-${taskId}`);
+    const feedback = fbEl ? fbEl.value.trim() : '';
+    socket.emit('host_verify_dare', { taskId, decision, feedback });
+    playSound(decision === 'approve' ? 'win' : 'click');
+  };
+
+  window.retryCompletionInstagramDM = function (taskId) {
+    if (!socket || !roomState || !roomState.me?.isHost) return;
+    socket.emit('retry_completion_ig_dm', { taskId });
+    playSound('click');
+  };
+
   window.reviewDare = function (taskId, decision) {
     if (!socket) return;
     const fbEl = document.getElementById(`feedback-note-${taskId}`);
     const feedback = fbEl ? fbEl.value.trim() : '';
-    socket.emit('review_dare', { taskId, decision, feedback });
+    socket.emit('host_verify_dare', { taskId, decision, feedback });
     playSound(decision === 'approve' ? 'win' : 'click');
   };
 
@@ -880,13 +894,20 @@
 
   function updateTabBadges() {
     if (!roomState) return;
-    const childWaitingReview = (roomState.tasksForMyChild || []).filter((t) => t.status === 'submitted').length;
+    const hostPendingVerify = roomState.me?.isHost && roomState.hostVerificationQueue
+      ? (roomState.hostVerificationQueue.pending || []).length
+      : 0;
     const maPending = (roomState.tasksFromMyMa || []).filter((t) => t.status === 'pending').length;
+
+    const bHostVerify = document.getElementById('badge-host-verify');
+    if (bHostVerify) {
+      bHostVerify.textContent = hostPendingVerify;
+      bHostVerify.classList.toggle('hidden', hostPendingVerify === 0);
+    }
 
     const bChild = document.getElementById('badge-child-pending');
     if (bChild) {
-      bChild.textContent = childWaitingReview;
-      bChild.classList.toggle('hidden', childWaitingReview === 0);
+      bChild.classList.add('hidden');
     }
 
     const bMa = document.getElementById('badge-ma-pending');
@@ -990,6 +1011,93 @@
       }
     }
     document.getElementById('btn-trigger-reveal').classList.toggle('hidden', !(isHost && phase === 'playing'));
+
+    // Host Dare Verification Queue
+    const verifySection = document.getElementById('host-verification-section');
+    const verifyList = document.getElementById('host-verification-list');
+    const verifyCountPill = document.getElementById('host-verify-count-pill');
+    if (verifySection && verifyList) {
+      const showVerify = isHost && phase === 'playing';
+      verifySection.classList.toggle('hidden', !showVerify);
+      if (showVerify) {
+        const q = roomState.hostVerificationQueue || { pending: [], recentlyVerified: [] };
+        const pending = q.pending || [];
+        const recent = q.recentlyVerified || [];
+
+        if (verifyCountPill) {
+          verifyCountPill.textContent = pending.length === 0 ? '0 Waiting' : `${pending.length} Waiting Verification`;
+          verifyCountPill.className = pending.length > 0
+            ? 'px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 animate-pulse'
+            : 'px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700';
+        }
+
+        const renderCompletionIgBadge = (t) => {
+          const igTarget = t.completionIgTargetHandle ? `@${t.completionIgTargetHandle}` : (t.childInstagramHandle ? `@${t.childInstagramHandle}` : 'IG');
+          if (t.completionIgStatus === 'sent') {
+            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-pink-500/15 text-pink-300 border border-pink-500/30">📸 Completion DM Sent to ${escapeHtml(igTarget)}</span>`;
+          }
+          if (t.completionIgStatus === 'sending') {
+            return '<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 animate-pulse">⏳ Sending Completion DM...</span>';
+          }
+          if (t.completionIgStatus === 'failed') {
+            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30" title="${escapeHtml(t.completionIgDetail || '')}">⚠️ Completion DM Failed</span> <button type="button" onclick="retryCompletionInstagramDM('${t.id}')" class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-pink-600 hover:bg-pink-500 text-white transition">Retry DM</button>`;
+          }
+          if (t.completionIgStatus === 'dry_run') {
+            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-pink-300 border border-pink-500/20" title="${escapeHtml(t.completionIgDetail || '')}">📸 Completion DM Preview (${escapeHtml(igTarget)})</span>`;
+          }
+          if (t.completionIgStatus === 'skipped') {
+            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700" title="${escapeHtml(t.completionIgDetail || '')}">IG Skipped (No handle)</span>`;
+          }
+          return '';
+        };
+
+        if (pending.length === 0 && recent.length === 0) {
+          verifyList.innerHTML = '<div class="text-xs text-slate-400 py-2">No submitted dares waiting for verification yet. When a Chris Child taps "I Did It! ✅", it will appear right here!</div>';
+        } else {
+          const pendingHtml = pending.map((t) => `
+            <div class="p-4 rounded-2xl bg-slate-900/90 border border-amber-500/35 space-y-2.5">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="text-lg">${escapeHtml(t.childAvatar)}</span>
+                  <span class="text-xs font-black text-white">${escapeHtml(t.childName)}</span>
+                  ${t.childInstagramHandle ? `<span class="text-[10px] font-mono text-pink-300">@${escapeHtml(t.childInstagramHandle)}</span>` : ''}
+                  <span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">${escapeHtml(t.dayLabel)} · +${t.xpReward} XP</span>
+                </div>
+                <span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">Needs Host Verification</span>
+              </div>
+              <div class="text-sm font-bold text-white">${escapeHtml(t.title)}</div>
+              <div class="text-xs text-indigo-200 bg-indigo-950/50 border border-indigo-800/50 p-2.5 rounded-xl"><strong>Child's Proof:</strong> ${escapeHtml(t.proofNote || 'Completed!')}</div>
+              <div class="flex flex-col sm:flex-row gap-2 pt-1">
+                <input type="text" id="host-verify-note-${t.id}" placeholder="Optional note (e.g. Verified! Awesome job! 🎉)" class="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white">
+                <button type="button" onclick="hostVerifyDare('${t.id}', 'approve')" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition shrink-0">Verify &amp; Send DM ✅</button>
+                <button type="button" onclick="hostVerifyDare('${t.id}', 'retry')" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition shrink-0">Needs Redo 😄</button>
+              </div>
+            </div>
+          `).join('');
+
+          const recentHtml = recent.length > 0 ? `
+            <div class="pt-2 border-t border-slate-800/80 space-y-2">
+              <div class="text-[10px] font-mono uppercase tracking-wider text-slate-400">Recently Verified</div>
+              ${recent.map((t) => `
+                <div class="px-3.5 py-2.5 rounded-2xl bg-slate-900/60 border border-slate-800 flex items-center justify-between gap-2 flex-wrap">
+                  <div class="flex items-center gap-2 min-w-0 flex-wrap">
+                    <span>${escapeHtml(t.childAvatar)}</span>
+                    <span class="text-xs font-bold text-white">${escapeHtml(t.childName)}</span>
+                    <span class="text-[11px] text-slate-400 truncate max-w-[220px]">"${escapeHtml(t.title)}"</span>
+                    <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">Verified ✅ (+${t.xpReward} XP)</span>
+                  </div>
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    ${renderCompletionIgBadge(t)}
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          ` : '';
+
+          verifyList.innerHTML = pendingHtml + recentHtml;
+        }
+      }
+    }
 
     // One-Time Manual Pick Section
     const manualSection = document.getElementById('manual-pick-section');
@@ -1201,8 +1309,8 @@
         };
         const statusLabels = {
           pending: 'Waiting on Child',
-          submitted: 'Submitted! Review Now',
-          approved: `Approved (+${t.xpReward} XP)`
+          submitted: 'Submitted · Waiting Host Verification',
+          approved: `Verified & Completed (+${t.xpReward} XP)`
         };
 
         const igTarget = t.igTargetHandle ? `@${t.igTargetHandle}` : 'IG';
@@ -1229,10 +1337,8 @@
             <div class="text-sm font-bold text-white">${escapeHtml(t.title)}</div>
             ${t.proofNote ? `<div class="text-xs text-indigo-200 bg-indigo-950/50 border border-indigo-800/50 p-2.5 rounded-xl"><strong>Child's Proof:</strong> ${escapeHtml(t.proofNote)}</div>` : ''}
             ${t.status === 'submitted' && roomState.phase === 'playing' ? `
-              <div class="flex flex-col sm:flex-row gap-2 pt-1">
-                <input type="text" id="feedback-note-${t.id}" placeholder="Optional feedback (e.g. Nailed it!)" class="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white">
-                <button onclick="reviewDare('${t.id}', 'approve')" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition">Approve ✅</button>
-                <button onclick="reviewDare('${t.id}', 'retry')" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition">Try Again 😄</button>
+              <div class="text-[11px] text-amber-200 bg-amber-950/40 border border-amber-700/40 px-3 py-2 rounded-xl">
+                🔍 Submitted by your Chris Child! Waiting for the Host to verify completion &amp; send their completion DM.
               </div>
             ` : ''}
           </div>
@@ -1277,9 +1383,9 @@
     } else {
       list.innerHTML = tasks.map((t) => {
         const badge = t.status === 'approved'
-          ? `<span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">Approved (+${t.xpReward} XP) 🏆</span>`
+          ? `<span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">Verified &amp; Completed (+${t.xpReward} XP) 🏆</span>`
           : t.status === 'submitted'
-            ? '<span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">Waiting for Chris Ma Review</span>'
+            ? '<span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">Waiting for Host Verification 🔍</span>'
             : '<span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-pink-500/20 text-pink-300 border border-pink-500/40">Action Needed</span>';
 
         return `
