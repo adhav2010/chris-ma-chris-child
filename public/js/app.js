@@ -771,6 +771,15 @@
     }
   };
 
+  window.sendDareRemindersNow = function (target = 'both') {
+    if (!socket || !roomState || roomState.phase !== 'playing') return;
+    const cleanTarget = ['both', 'ma', 'child'].includes(target) ? target : 'both';
+    socket.emit('send_dare_reminders', { target: cleanTarget });
+    playSound('click');
+  };
+
+  window.sendDareReminders = window.sendDareRemindersNow;
+
   window.lockGuess = function (suspectId) {
     if (!socket || !roomState || roomState.phase !== 'playing') return;
     socket.emit('lock_guess', { suspectId });
@@ -959,6 +968,26 @@
     const resendAllBtn = document.getElementById('btn-resend-all-welcome');
     if (resendAllBtn) {
       resendAllBtn.classList.toggle('hidden', !(isHost && phase === 'playing'));
+    }
+    const reminderBtn = document.getElementById('btn-send-dare-reminders');
+    const reminderBadge = document.getElementById('reminder-pending-badge');
+    if (reminderBtn) {
+      const showReminderBtn = isHost && phase === 'playing';
+      reminderBtn.classList.toggle('hidden', !showReminderBtn);
+      if (showReminderBtn && roomState.reminderSummary) {
+        const rs = roomState.reminderSummary;
+        const maCount = rs.pendingMaCount || 0;
+        const childCount = rs.pendingChildCount || 0;
+        const totalPending = maCount + childCount;
+        if (reminderBadge) {
+          reminderBadge.textContent = String(totalPending);
+          reminderBadge.classList.toggle('hidden', totalPending === 0);
+        }
+        const autoInfo = rs.autoReminderEnabled
+          ? `Auto-runs daily at ${rs.reminderTimeLabel}.`
+          : 'Auto-reminders disabled.';
+        reminderBtn.title = `Click to send immediately · ${maCount} Chris Ma(s) haven't sent today's dare · ${childCount} Chris Child(ren) haven't completed today's dare. ${autoInfo}`;
+      }
     }
     document.getElementById('btn-trigger-reveal').classList.toggle('hidden', !(isHost && phase === 'playing'));
 

@@ -96,6 +96,68 @@ function formatWelcomeAndRulesDM({
   ].join('\n');
 }
 
+function formatMaDareReminderDM({
+  roomName,
+  roomCode,
+  maName,
+  maHandle,
+  childName,
+  childHandle,
+  childIsBot,
+  cooldownHours
+}) {
+  const cleanChildHandle = normalizeInstagramHandle(childHandle);
+  const childLine =
+    cleanChildHandle && !childIsBot && !cleanChildHandle.endsWith('.demo')
+      ? `${childName} (@${cleanChildHandle})`
+      : childName;
+  const cadenceNote =
+    cooldownHours > 0
+      ? `You can drop 1 secret dare every ${cooldownHours}h, and your slot is open right now!`
+      : `Your Chris Child is waiting for a fun daily dare from you today!`;
+
+  return [
+    '🎄⏰ CHRIS MA DARE REMINDER! ⏰🎄',
+    '',
+    `Hey @${maHandle} (${maName})!`,
+    `Friendly nudge from "${roomName}" (${roomCode}): you haven't sent today's secret dare to your Chris Child (${childLine}) yet!`,
+    '',
+    `🎭 ${cadenceNote}`,
+    '👉 Open ChrisMaVerse → "My Chris Child" tab → Dare Forge to send a dare & earn +10 XP!',
+    '🤫 Keep your identity 100% secret until the Christmas Grand Reveal!'
+  ].join('\n');
+}
+
+function formatChildDareReminderDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  pendingDares
+}) {
+  const dares = Array.isArray(pendingDares) ? pendingDares : [];
+  const primary = dares[0] || { dayLabel: 'Daily Dare', xpReward: 50, title: 'Check your ChrisMaVerse dare!' };
+  const extraCount = Math.max(0, dares.length - 1);
+  const lines = [
+    '🎄⚡ CHRIS CHILD DAILY DARE REMINDER! ⚡🎄',
+    '',
+    `Hey @${childHandle} (${childName})!`,
+    `You haven't completed today's daily dare in "${roomName}" (${roomCode}) yet!`,
+    '',
+    `🔥 PENDING DARE (${primary.dayLabel || 'Daily Dare'} · +${primary.xpReward || 50} XP):`,
+    `"${primary.title}"`
+  ];
+  if (extraCount > 0) {
+    lines.push(`(+ ${extraCount} more pending dare${extraCount > 1 ? 's' : ''} waiting for you today!)`);
+  }
+  lines.push(
+    '',
+    '👉 Complete it and tap "I Did It! ✅" in ChrisMaVerse ("My Chris Ma" tab) to claim your XP!',
+    '🤫 Your Secret Chris Ma is waiting to review it!'
+  );
+  return lines.join('\n');
+}
+
 async function sendViaGraphApi(targetHandle, messageText) {
   const token = process.env.IG_GRAPH_ACCESS_TOKEN;
   const pageId = process.env.IG_GRAPH_PAGE_ID;
@@ -412,12 +474,133 @@ async function sendWelcomeAndRulesDM({
   return sendMessageDM({ targetHandle: cleanHandle, isBot, messageText });
 }
 
+function parseJsonFromStdout(stdout, fallback) {
+  if (!stdout) return fallback;
+  try {
+    return JSON.parse(stdout);
+  } catch {
+    const lastLine = stdout.split(/\r?\n/).filter(Boolean).pop();
+    if (lastLine) {
+      try {
+        return JSON.parse(lastLine);
+      } catch {
+        return fallback;
+      }
+    }
+    return fallback;
+  }
+}
+
+async function sendBulkReminderDMs(rawTasks) {
+  const tasks = [];
+  const seen = new Set();
+
+  for (const item of rawTasks || []) {
+    if (!item || item.isBot) continue;
+    const cleanHandle = normalizeInstagramHandle(item.username || item.handle);
+    if (!cleanHandle || cleanHandle.endsWith('.demo') || !isValidInstagramHandle(cleanHandle)) continue;
+    const kind = String(item.kind || 'reminder').trim().toLowerCase();
+    const message = String(item.message || '').trim();
+    if (!message) continue;
+    const dedupeKey = `${cleanHandle}::${kind}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    tasks.push({ username: cleanHandle, kind, message });
+  }
+
+  if (tasks.length === 0) {
+    return {
+      status: 'skipped',
+      detail: 'No live participant Instagram handles to remind.',
+      summary: { total: 0, dmsSent: 0, dmsFailed: 0 },
+      results: []
+    };
+  }
+
+  const { mode, configured, officialHandle } = getInstagramStatus();
+
+  if (mode === 'dry_run' || !configured) {
+    console.log(
+      `[IG DRY-RUN] Would send ${tasks.length} dare reminder DM(s) from @${officialHandle}: ${tasks
+        .map((t) => `@${t.username} (${t.kind})`)
+        .join(', ')}`
+    );
+    return {
+      status: 'dry_run',
+      detail: `Dry-Run: would send ${tasks.length} dare reminder DM(s) from @${officialHandle}.`,
+      summary: { total: tasks.length, dmsSent: tasks.length, dmsFailed: 0 },
+      results: tasks.map((t) => ({ username: t.username, kind: t.kind, dmStatus: 'dry_run' }))
+    };
+  }
+
+  if (mode === 'graph_api') {
+    const results = [];
+    let dmsSent = 0;
+    let dmsFailed = 0;
+    for (const task of tasks) {
+      try {
+        await sendViaGraphApi(task.username, task.message);
+        dmsSent += 1;
+        results.push({ username: task.username, kind: task.kind, dmStatus: 'sent' });
+      } catch (err) {
+        dmsFailed += 1;
+        results.push({ username: task.username, kind: task.kind, dmStatus: 'failed', dmError: err.message });
+      }
+    }
+    return {
+      status: 'done',
+      detail: `Graph API reminders: ${dmsSent} sent, ${dmsFailed} failed.`,
+      summary: { total: tasks.length, dmsSent, dmsFailed },
+      results
+    };
+  }
+
+  if (mode !== 'instagrapi') {
+    return {
+      status: 'dry_run',
+      detail: `Unknown IG_MODE "${mode}"`,
+      summary: { total: 0, dmsSent: 0, dmsFailed: 0 },
+      results: []
+    };
+  }
+
+  try {
+    const { stdout } = await runInstagrapiScript('send_ig_bulk_dms.py', ['--tasks-stdin'], JSON.stringify(tasks));
+    const parsed = parseJsonFromStdout(stdout, {
+      results: [],
+      summary: { total: tasks.length, dmsSent: 0, dmsFailed: 0 }
+    });
+    const s = parsed.summary || {};
+    return {
+      status: 'done',
+      summary: {
+        total: s.total ?? tasks.length,
+        dmsSent: s.dmsSent || 0,
+        dmsFailed: s.dmsFailed || 0
+      },
+      results: parsed.results || [],
+      detail: `@${officialHandle} reminder DMs: ${s.dmsSent || 0} sent, ${s.dmsFailed || 0} failed.`
+    };
+  } catch (err) {
+    console.error('[IG REMINDER DM ERROR]:', err.message);
+    return {
+      status: 'failed',
+      detail: err.message,
+      summary: { total: tasks.length, dmsSent: 0, dmsFailed: tasks.length },
+      results: []
+    };
+  }
+}
+
 module.exports = {
   normalizeInstagramHandle,
   isValidInstagramHandle,
   getInstagramStatus,
   sendDareDM,
   sendWelcomeAndRulesDM,
+  formatMaDareReminderDM,
+  formatChildDareReminderDM,
+  sendBulkReminderDMs,
   onboardParticipantsOnDraw,
   autoFollowParticipants
 };

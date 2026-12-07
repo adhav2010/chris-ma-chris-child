@@ -15,6 +15,9 @@ const {
   getInstagramStatus,
   sendDareDM,
   sendWelcomeAndRulesDM,
+  formatMaDareReminderDM,
+  formatChildDareReminderDM,
+  sendBulkReminderDMs,
   onboardParticipantsOnDraw
 } = require('./services/instagram');
 
@@ -25,6 +28,68 @@ const parsedCooldownHours = rawCooldownEnv === '' ? NaN : Number(rawCooldownEnv)
 const DARE_COOLDOWN_HOURS =
   Number.isFinite(parsedCooldownHours) && parsedCooldownHours >= 0 ? parsedCooldownHours : 24;
 const DARE_COOLDOWN_MS = DARE_COOLDOWN_HOURS * 60 * 60 * 1000;
+
+const rawAutoReminderEnv = (process.env.AUTO_DARE_REMINDERS_ENABLED || 'true').trim().toLowerCase();
+const AUTO_DARE_REMINDERS_ENABLED = !['false', '0', 'no', 'off'].includes(rawAutoReminderEnv);
+const DARE_REMINDER_TIMEZONE = (() => {
+  const tz = (process.env.DARE_REMINDER_TIMEZONE || process.env.TZ || 'Asia/Kolkata').trim();
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date());
+    return tz;
+  } catch {
+    return 'UTC';
+  }
+})();
+function parseReminderSlots(rawTimes, legacyHour, legacyMinute) {
+  const defaultSlots = [
+    { hour: 16, minute: 0, slotKey: '16:00', totalMinutes: 16 * 60 },
+    { hour: 22, minute: 0, slotKey: '22:00', totalMinutes: 22 * 60 }
+  ];
+  const raw = String(rawTimes || '').trim();
+  const parsed = [];
+  const seen = new Set();
+
+  if (raw) {
+    for (const token of raw.split(',')) {
+      const m = token.trim().match(/^(\d{1,2})(?::(\d{2}))?$/);
+      if (!m) continue;
+      const hour = Number(m[1]);
+      const minute = m[2] !== undefined ? Number(m[2]) : 0;
+      if (!Number.isInteger(hour) || hour < 0 || hour > 23) continue;
+      if (!Number.isInteger(minute) || minute < 0 || minute > 59) continue;
+      const slotKey = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+      if (seen.has(slotKey)) continue;
+      seen.add(slotKey);
+      parsed.push({ hour, minute, slotKey, totalMinutes: hour * 60 + minute });
+    }
+  } else if (String(legacyHour || '').trim() !== '') {
+    const hour = Number(String(legacyHour).trim());
+    const minute = String(legacyMinute || '').trim() !== '' ? Number(String(legacyMinute).trim()) : 0;
+    if (
+      Number.isInteger(hour) &&
+      hour >= 0 &&
+      hour <= 23 &&
+      Number.isInteger(minute) &&
+      minute >= 0 &&
+      minute <= 59
+    ) {
+      const slotKey = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+      parsed.push({ hour, minute, slotKey, totalMinutes: hour * 60 + minute });
+    }
+  }
+
+  const slots = parsed.length > 0 ? parsed : defaultSlots;
+  return slots.sort((a, b) => a.totalMinutes - b.totalMinutes);
+}
+
+const DARE_REMINDER_SLOTS = parseReminderSlots(
+  process.env.DARE_REMINDER_TIMES,
+  process.env.DARE_REMINDER_HOUR,
+  process.env.DARE_REMINDER_MINUTE
+);
+const REMINDER_CHECK_INTERVAL_MS = 60 * 1000;
+const AUTO_REMINDER_GRACE_MS = 60 * 60 * 1000; // Wait 1h after chits are drawn before auto-nagging
+const MANUAL_REMINDER_COOLDOWN_MS = 60 * 1000;
 
 const app = express();
 const server = http.createServer(app);
@@ -274,7 +339,51 @@ function getValidManualTargets(room, pickerId) {
   return candidates;
 }
 
-function getDareCooldownInfo(room, maId) {
+function getTimePartsInTimezone(dateInput = Date.now(), timeZone = DARE_REMINDER_TIMEZONE) {
+  const date = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  });
+  const parts = {};
+  for (const part of fmt.formatToParts(date)) {
+    if (part.type !== 'literal') {
+      parts[part.type] = part.value;
+    }
+  }
+  const hourNum = Number(parts.hour);
+  const minuteNum = Number(parts.minute);
+  return {
+    dateKey: `${parts.year}-${parts.month}-${parts.day}`,
+    hour: Number.isFinite(hourNum) ? hourNum % 24 : 0,
+    minute: Number.isFinite(minuteNum) ? minuteNum : 0
+  };
+}
+
+function getDateKeyInTimezone(dateInput, timeZone = DARE_REMINDER_TIMEZONE) {
+  const ms = dateInput instanceof Date ? dateInput.getTime() : new Date(dateInput).getTime();
+  if (!Number.isFinite(ms)) return '';
+  return getTimePartsInTimezone(ms, timeZone).dateKey;
+}
+
+function formatSlot12h({ hour, minute }) {
+  const period = hour >= 12 ? 'PM' : 'AM';
+  const h12 = hour % 12 === 0 ? 12 : hour % 12;
+  const mm = String(minute).padStart(2, '0');
+  return `${h12}:${mm} ${period}`;
+}
+
+function formatReminderTimeLabel() {
+  const labels = DARE_REMINDER_SLOTS.map(formatSlot12h);
+  return `${labels.join(' & ')} (${DARE_REMINDER_TIMEZONE})`;
+}
+
+function getDareCooldownInfo(room, maId, nowMs = Date.now()) {
   if (!maId || DARE_COOLDOWN_MS <= 0) {
     return {
       onCooldown: false,
@@ -302,7 +411,7 @@ function getDareCooldownInfo(room, maId) {
     };
   }
   const nextDareMs = latestMs + DARE_COOLDOWN_MS;
-  const remainingMs = Math.max(0, nextDareMs - Date.now());
+  const remainingMs = Math.max(0, nextDareMs - nowMs);
   return {
     onCooldown: remainingMs > 0,
     cooldownMs: DARE_COOLDOWN_MS,
@@ -310,6 +419,57 @@ function getDareCooldownInfo(room, maId) {
     nextDareAt: new Date(nextDareMs).toISOString(),
     remainingMs
   };
+}
+
+function getPendingDareReminders(room, nowMs = Date.now(), timeZone = DARE_REMINDER_TIMEZONE) {
+  if (!room || room.phase !== 'playing') {
+    return { maReminders: [], childReminders: [] };
+  }
+
+  const todayKey = getTimePartsInTimezone(nowMs, timeZone).dateKey;
+  const maReminders = [];
+  const childReminders = [];
+
+  for (const player of room.players || []) {
+    if (!player || player.isBot) continue;
+
+    // 1. Check if this player (as a Chris Ma) still needs to send today's dare
+    const childId = room.assignments ? room.assignments[player.id] : null;
+    const child = childId ? findPlayer(room, childId) : null;
+    if (child) {
+      let needsToSendDare = false;
+      if (DARE_COOLDOWN_MS > 0) {
+        needsToSendDare = !getDareCooldownInfo(room, player.id, nowMs).onCooldown;
+      } else {
+        const sentToday = (room.tasks || []).some(
+          (t) => t.maId === player.id && getDateKeyInTimezone(t.createdAt, timeZone) === todayKey
+        );
+        needsToSendDare = !sentToday;
+      }
+
+      if (needsToSendDare) {
+        maReminders.push({ ma: player, child });
+      }
+    }
+
+    // 2. Check if this player (as a Chris Child) has uncompleted today's daily dare(s)
+    const pendingDares = (room.tasks || [])
+      .filter((t) => {
+        if (t.childId !== player.id || t.status !== 'pending' || !t.createdAt) return false;
+        const createdMs = new Date(t.createdAt).getTime();
+        if (!Number.isFinite(createdMs)) return false;
+        const isToday = getDateKeyInTimezone(createdMs, timeZone) === todayKey;
+        const withinActiveCycle = DARE_COOLDOWN_MS > 0 && nowMs - createdMs >= 0 && nowMs - createdMs < DARE_COOLDOWN_MS;
+        return isToday || withinActiveCycle;
+      })
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    if (pendingDares.length > 0) {
+      childReminders.push({ child: player, pendingDares });
+    }
+  }
+
+  return { maReminders, childReminders };
 }
 
 function formatRemainingDuration(ms) {
@@ -475,6 +635,20 @@ function buildClientState(room, viewerId) {
     instagramStatus: getInstagramStatus(),
     dareCooldownHours: DARE_COOLDOWN_HOURS,
     dareCooldown: viewer ? getDareCooldownInfo(room, viewerId) : null,
+    reminderSummary:
+      room.phase === 'playing'
+        ? (() => {
+            const { maReminders, childReminders } = getPendingDareReminders(room);
+            return {
+              pendingMaCount: maReminders.length,
+              pendingChildCount: childReminders.length,
+              autoReminderEnabled: AUTO_DARE_REMINDERS_ENABLED,
+              reminderTimeLabel: formatReminderTimeLabel(),
+              lastReminderRunAt: room.lastReminderRunAt || null,
+              lastReminderSummary: room.lastReminderSummary || null
+            };
+          })()
+        : null,
     myChrisMaRevealed: room.phase === 'revealed' && myMaId ? findPlayer(room, myMaId) : null,
     players: publicPlayers,
     tasksForMyChild,
@@ -645,6 +819,194 @@ async function dispatchWelcomeInstagramDM(roomObj, maPlayer, childPlayer, { noti
         type: 'error',
         message: `Welcome IG DM failed for @${maPlayer.instagramHandle}: ${err.message}`
       });
+    }
+  }
+}
+
+const activeReminderRooms = new Set();
+let reminderSchedulerTimer = null;
+
+async function dispatchRoomDareReminders(roomObj, { target = 'both', source = 'manual', notifyHostId = null } = {}) {
+  if (!roomObj || roomObj.phase !== 'playing') {
+    return { status: 'skipped', detail: 'Room is not in playing phase.' };
+  }
+  if (activeReminderRooms.has(roomObj.code)) {
+    if (notifyHostId) {
+      emitToPlayer(roomObj.code, notifyHostId, 'toast', {
+        type: 'info',
+        message: 'Dare reminders are already being dispatched for this room...'
+      });
+    }
+    return { status: 'busy', detail: 'Reminder dispatch already in progress.' };
+  }
+
+  activeReminderRooms.add(roomObj.code);
+  try {
+    const { maReminders, childReminders } = getPendingDareReminders(roomObj);
+    const includeMa = target === 'both' || target === 'ma';
+    const includeChild = target === 'both' || target === 'child';
+    const selectedMa = includeMa ? maReminders : [];
+    const selectedChild = includeChild ? childReminders : [];
+
+    if (selectedMa.length === 0 && selectedChild.length === 0) {
+      if (notifyHostId) {
+        emitToPlayer(roomObj.code, notifyHostId, 'toast', {
+          type: 'success',
+          message: 'Everyone is caught up! All Chris Mas sent their dare and all Chris Children completed today\'s dare! 🎉'
+        });
+      }
+      return {
+        status: 'none_pending',
+        detail: 'No pending Chris Ma or Chris Child reminders.',
+        maCount: 0,
+        childCount: 0
+      };
+    }
+
+    // Send instant in-app pings to any online players who need a reminder
+    for (const { ma, child } of selectedMa) {
+      emitToPlayer(roomObj.code, ma.id, 'secret_ping', {
+        title: `Dare Reminder: ${child.name} is waiting! ⏰`,
+        body: `You haven't sent today's secret dare to your Chris Child (${child.name}) yet. Open "My Chris Child" → Dare Forge!`
+      });
+    }
+    for (const { child, pendingDares } of selectedChild) {
+      emitToPlayer(roomObj.code, child.id, 'secret_ping', {
+        title: `Daily Dare Reminder! ⚡`,
+        body: `You still have ${pendingDares.length} uncompleted daily dare${pendingDares.length > 1 ? 's' : ''} today. Submit proof in "My Chris Ma"!`
+      });
+    }
+
+    // Build Instagram DM tasks
+    const dmTasks = [];
+    let maIgCount = 0;
+    let childIgCount = 0;
+
+    for (const { ma, child } of selectedMa) {
+      const cleanHandle = normalizeInstagramHandle(ma.instagramHandle);
+      if (!cleanHandle || cleanHandle.endsWith('.demo') || !isValidInstagramHandle(cleanHandle)) continue;
+      maIgCount += 1;
+      dmTasks.push({
+        username: cleanHandle,
+        kind: 'ma_reminder',
+        isBot: !!ma.isBot,
+        message: formatMaDareReminderDM({
+          roomName: roomObj.name,
+          roomCode: roomObj.code,
+          maName: ma.name,
+          maHandle: cleanHandle,
+          childName: child.name,
+          childHandle: child.instagramHandle || '',
+          childIsBot: !!child.isBot,
+          cooldownHours: DARE_COOLDOWN_HOURS
+        })
+      });
+    }
+
+    for (const { child, pendingDares } of selectedChild) {
+      const cleanHandle = normalizeInstagramHandle(child.instagramHandle);
+      if (!cleanHandle || cleanHandle.endsWith('.demo') || !isValidInstagramHandle(cleanHandle)) continue;
+      childIgCount += 1;
+      dmTasks.push({
+        username: cleanHandle,
+        kind: 'child_reminder',
+        isBot: !!child.isBot,
+        message: formatChildDareReminderDM({
+          roomName: roomObj.name,
+          roomCode: roomObj.code,
+          childName: child.name,
+          childHandle: cleanHandle,
+          pendingDares
+        })
+      });
+    }
+
+    const dmResult = await sendBulkReminderDMs(dmTasks);
+    const latestRoom = rooms.get(roomObj.code);
+    if (!latestRoom) return dmResult;
+
+    const dmsSent = dmResult.summary?.dmsSent || 0;
+    const dmsFailed = dmResult.summary?.dmsFailed || 0;
+    const summaryText = `${source === 'auto' ? 'Auto' : 'Manual'} reminders: ${selectedMa.length} Chris Ma(s), ${selectedChild.length} Chris Child(ren) (${dmsSent} IG DM${dmsSent === 1 ? '' : 's'} ${dmResult.status === 'dry_run' ? 'previewed' : 'sent'}${dmsFailed > 0 ? `, ${dmsFailed} failed` : ''}).`;
+
+    latestRoom.lastReminderRunAt = new Date().toISOString();
+    latestRoom.lastReminderSummary = summaryText;
+
+    // Privacy-safe public feed notice (counts only — never leak who didn't send/complete)
+    const parts = [];
+    if (selectedMa.length > 0) parts.push(`${selectedMa.length} Chris Ma${selectedMa.length === 1 ? '' : 's'} to send a dare`);
+    if (selectedChild.length > 0) parts.push(`${selectedChild.length} Chris Child${selectedChild.length === 1 ? '' : 'ren'} to finish today's dare`);
+    pushFeedItem(latestRoom, {
+      type: 'system',
+      icon: '⏰',
+      text: `${source === 'auto' ? 'Daily auto-reminder' : 'Host reminder'}: nudged ${parts.join(' and ')} via ${dmResult.status === 'dry_run' ? 'in-app ping & IG preview' : 'Instagram DM & in-app ping'}!`
+    });
+
+    saveRooms(false, latestRoom.code);
+    broadcastRoomState(latestRoom);
+
+    if (notifyHostId) {
+      const toastType = dmResult.status === 'failed' ? 'error' : dmsFailed > 0 ? 'info' : 'success';
+      emitToPlayer(latestRoom.code, notifyHostId, 'toast', {
+        type: toastType,
+        message: summaryText
+      });
+    } else if (dmResult.status === 'dry_run') {
+      console.log(`[IG REMINDER] Room ${latestRoom.code}: ${summaryText}`);
+    }
+
+    return {
+      ...dmResult,
+      maCount: selectedMa.length,
+      childCount: selectedChild.length,
+      maIgCount,
+      childIgCount,
+      summaryText
+    };
+  } finally {
+    activeReminderRooms.delete(roomObj.code);
+  }
+}
+
+async function runScheduledDailyReminders(nowMs = Date.now()) {
+  if (!AUTO_DARE_REMINDERS_ENABLED || DARE_REMINDER_SLOTS.length === 0) return;
+  const { dateKey, hour, minute } = getTimePartsInTimezone(nowMs, DARE_REMINDER_TIMEZONE);
+  const currentTotalMinutes = hour * 60 + minute;
+
+  let latestDueSlot = null;
+  for (const slot of DARE_REMINDER_SLOTS) {
+    if (currentTotalMinutes >= slot.totalMinutes) {
+      latestDueSlot = slot;
+    }
+  }
+  if (!latestDueSlot) return;
+
+  const slotToken = `${dateKey}@${latestDueSlot.slotKey}`;
+
+  for (const room of rooms.values()) {
+    if (!room || room.phase !== 'playing' || room.isDemoRoom) continue;
+    if (room.lastAutoReminderSlot === slotToken) continue;
+
+    if (room.seasonStartedAt) {
+      const startedMs = new Date(room.seasonStartedAt).getTime();
+      if (Number.isFinite(startedMs) && nowMs - startedMs < AUTO_REMINDER_GRACE_MS) {
+        continue;
+      }
+    }
+
+    const { maReminders, childReminders } = getPendingDareReminders(room, nowMs);
+    room.lastAutoReminderSlot = slotToken;
+    room.lastAutoReminderDate = dateKey;
+    saveRooms(false, room.code);
+
+    if (maReminders.length === 0 && childReminders.length === 0) {
+      continue;
+    }
+
+    try {
+      await dispatchRoomDareReminders(room, { target: 'both', source: 'auto' });
+    } catch (err) {
+      console.error(`[AUTO REMINDER ERROR] Room ${room.code}:`, err.message);
     }
   }
 }
@@ -1081,6 +1443,34 @@ app.post('/api/rooms/restore', async (req, res) => {
   });
 });
 
+// Optional external cron trigger for daily dare reminders (requires REMINDER_CRON_SECRET)
+app.post('/api/reminders/run', async (req, res) => {
+  const configuredSecret = (process.env.REMINDER_CRON_SECRET || '').trim();
+  if (!configuredSecret) {
+    return res.status(403).json({ error: 'External reminder trigger is disabled (set REMINDER_CRON_SECRET to enable).' });
+  }
+  const authHeader = String(req.headers.authorization || '');
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const providedSecret = String(req.headers['x-cron-secret'] || bearerToken || '').trim();
+  if (providedSecret !== configuredSecret) {
+    return res.status(401).json({ error: 'Invalid reminder cron secret.' });
+  }
+
+  const targetCode = req.body?.roomCode ? sanitizeRoomCode(req.body.roomCode) : null;
+  const target = ['both', 'ma', 'child'].includes(req.body?.target) ? req.body.target : 'both';
+  const targetRooms = targetCode
+    ? [rooms.get(targetCode)].filter((r) => r && r.phase === 'playing')
+    : Array.from(rooms.values()).filter((r) => r && r.phase === 'playing' && !r.isDemoRoom);
+
+  const results = [];
+  for (const room of targetRooms) {
+    const out = await dispatchRoomDareReminders(room, { target, source: 'auto' });
+    results.push({ roomCode: room.code, ...out });
+  }
+
+  res.json({ ok: true, roomsProcessed: results.length, results });
+});
+
 // ==========================================
 // SOCKET.IO REAL-TIME ENGINE
 // ==========================================
@@ -1241,6 +1631,10 @@ io.on('connection', (socket) => {
     r.secretThreads = {};
     r.guesses = {};
     r.awards = [];
+    r.lastAutoReminderSlot = null;
+    r.lastAutoReminderDate = null;
+    r.lastReminderRunAt = null;
+    r.lastReminderSummary = null;
     r.players.forEach((p) => {
       p.hasPeeked = false;
     });
@@ -1279,6 +1673,10 @@ io.on('connection', (socket) => {
     r.secretThreads = {};
     r.guesses = {};
     r.awards = [];
+    r.lastAutoReminderSlot = null;
+    r.lastAutoReminderDate = null;
+    r.lastReminderRunAt = null;
+    r.lastReminderSummary = null;
     r.players.forEach((p) => {
       p.hasPeeked = false;
     });
@@ -1536,6 +1934,45 @@ io.on('connection', (socket) => {
     r.lastBulkWelcomeResendAt = now;
     socket.emit('toast', { type: 'info', message: 'Resending welcome IG DMs & follow requests to participants...' });
     onboardRoomParticipantsOnDraw(r, r.hostId, { sendWelcomeDMs: true });
+  });
+
+  // Host triggers dare reminder DMs (to Chris Mas who haven't sent today's dare & Chris Children who haven't completed today's dare)
+  socket.on('send_dare_reminders', ({ target } = {}) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.hostId !== socket.playerId || r.phase !== 'playing') return;
+    const cleanTarget = ['both', 'ma', 'child'].includes(target) ? target : 'both';
+    const { maReminders, childReminders } = getPendingDareReminders(r);
+    const pendingCount =
+      cleanTarget === 'ma'
+        ? maReminders.length
+        : cleanTarget === 'child'
+          ? childReminders.length
+          : maReminders.length + childReminders.length;
+
+    if (pendingCount === 0) {
+      const msg =
+        cleanTarget === 'ma'
+          ? 'All Chris Mas have already sent today\'s dare! 🎉'
+          : cleanTarget === 'child'
+            ? 'All Chris Children have already completed today\'s dare! 🎉'
+            : 'Everyone is caught up! All Chris Mas sent their dare and all Chris Children completed today\'s dare! 🎉';
+      return socket.emit('toast', { type: 'success', message: msg });
+    }
+
+    const now = Date.now();
+    if (!r.lastManualReminderByTarget) r.lastManualReminderByTarget = {};
+    const lastSentAt = r.lastManualReminderByTarget[cleanTarget] || 0;
+    const cooldownMs = 20 * 1000;
+    if (lastSentAt && now - lastSentAt < cooldownMs) {
+      const waitSecs = Math.ceil((cooldownMs - (now - lastSentAt)) / 1000);
+      return socket.emit('toast', {
+        type: 'info',
+        message: `Please wait ${waitSecs}s before sending that reminder again.`
+      });
+    }
+    r.lastManualReminderByTarget[cleanTarget] = now;
+    socket.emit('toast', { type: 'info', message: 'Sending reminder DMs now...' });
+    dispatchRoomDareReminders(r, { target: cleanTarget, source: 'manual', notifyHostId: r.hostId });
   });
 
   // Chris Child submits dare completion
@@ -1871,6 +2308,10 @@ io.on('connection', (socket) => {
     r.secretThreads = {};
     r.guesses = {};
     r.awards = [];
+    r.lastAutoReminderSlot = null;
+    r.lastAutoReminderDate = null;
+    r.lastReminderRunAt = null;
+    r.lastReminderSummary = null;
     r.players.forEach((p) => {
       p.hasPeeked = false;
     });
@@ -1910,11 +2351,26 @@ io.on('connection', (socket) => {
 initStorage().then(() => {
   server.listen(PORT, () => {
     console.log(`🎄 ChrisMaVerse (Chris Ma Chris Child) running on http://localhost:${PORT}`);
+    if (AUTO_DARE_REMINDERS_ENABLED) {
+      console.log(`⏰ Daily dare reminders scheduled at ${formatReminderTimeLabel()}`);
+      runScheduledDailyReminders().catch((err) =>
+        console.error('[AUTO REMINDER STARTUP ERROR]:', err.message)
+      );
+      reminderSchedulerTimer = setInterval(() => {
+        runScheduledDailyReminders().catch((err) =>
+          console.error('[AUTO REMINDER TICK ERROR]:', err.message)
+        );
+      }, REMINDER_CHECK_INTERVAL_MS);
+    }
   });
 });
 
 async function gracefulShutdown(signal) {
   console.log(`Received ${signal}, flushing room data before exit...`);
+  if (reminderSchedulerTimer) {
+    clearInterval(reminderSchedulerTimer);
+    reminderSchedulerTimer = null;
+  }
   try {
     if (saveTimer) {
       clearTimeout(saveTimer);

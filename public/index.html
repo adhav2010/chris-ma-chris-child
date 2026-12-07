@@ -406,6 +406,11 @@
               <i class="fa-brands fa-instagram"></i>
               <span>Resend Welcome DMs</span>
             </button>
+            <button id="btn-send-dare-reminders" onclick="sendDareRemindersNow('both')" class="hidden px-4 py-2.5 rounded-xl bg-amber-600/85 hover:bg-amber-500 border border-amber-400/50 text-white text-xs font-bold transition flex items-center gap-2 shadow-md">
+              <i class="fa-solid fa-bell"></i>
+              <span>Send Reminder DMs Now</span>
+              <span id="reminder-pending-badge" class="hidden px-1.5 py-0.5 rounded-full bg-slate-950/60 text-[10px] font-mono">0</span>
+            </button>
             <button id="btn-trigger-reveal" onclick="confirmGrandReveal()" class="hidden px-5 py-2.5 rounded-xl btn-glow-primary text-white text-xs font-black transition flex items-center gap-2 shadow-lg">
               <i class="fa-solid fa-champagne-glasses"></i>
               <span>Christmas Grand Reveal 🎉</span>
