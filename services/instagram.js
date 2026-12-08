@@ -39,19 +39,41 @@ function getInstagramStatus() {
   };
 }
 
-function formatDareDM({ roomName, roomCode, childName, childHandle, dareTitle, dayLabel, xpReward }) {
-  return [
-    '🎄✨ CHRIS MA — CHRIS CHILD SECRET DARE! ✨🎄',
+function formatDareDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  dareTitle,
+  dayLabel,
+  xpReward,
+  isAlternate = false,
+  alternateDaresRemaining = 3
+}) {
+  const header = isAlternate
+    ? '🎄🔄 CHRIS MA — ALTERNATE SECRET DARE! 🔄🎄'
+    : '🎄✨ CHRIS MA — CHRIS CHILD SECRET DARE! ✨🎄';
+  const intro = isAlternate
+    ? `Your Secret Chris Ma 🎭 sent an alternate dare for you in "${roomName}" (${roomCode}):`
+    : `Your Secret Chris Ma 🎭 dropped a new mission for you in "${roomName}" (${roomCode}):`;
+  const lines = [
+    header,
     '',
     `Hey @${childHandle} (${childName})!`,
-    `Your Secret Chris Ma 🎭 dropped a new mission for you in "${roomName}" (${roomCode}):`,
+    intro,
     '',
     `🔥 DARE (${dayLabel} · +${xpReward} XP):`,
     `"${dareTitle}"`,
     '',
-    '👉 Complete it and reply "dare completed" right here (or submit in ChrisMaVerse) for Host verification!',
-    '🤫 Do not ask me who your Chris Ma is... my lips are sealed!'
-  ].join('\n');
+    '👉 Complete it and reply "dare completed" right here (or submit in ChrisMaVerse) for Host verification!'
+  ];
+  if (alternateDaresRemaining > 0) {
+    lines.push(
+      `🔄 Not comfortable with this dare? Reply "alternate dare" to ask your Chris Ma for another one (${alternateDaresRemaining}/3 left total).`
+    );
+  }
+  lines.push('🤫 Do not ask me who your Chris Ma is... my lips are sealed!');
+  return lines.join('\n');
 }
 
 function formatDareOutcomeDM({
@@ -128,6 +150,100 @@ function formatDareRedoDM({
     xpReward,
     hostFeedback
   });
+}
+
+function formatAlternateDareRequestMaDM({
+  roomName,
+  roomCode,
+  maName,
+  maHandle,
+  childName,
+  childHandle,
+  childIsBot,
+  dareTitle,
+  dayLabel,
+  xpReward,
+  usedCount,
+  maxCount
+}) {
+  const cleanChildHandle = normalizeInstagramHandle(childHandle);
+  const childLine =
+    cleanChildHandle && !childIsBot && !cleanChildHandle.endsWith('.demo')
+      ? `${childName} (@${cleanChildHandle})`
+      : childName;
+  const remaining = Math.max(0, Number(maxCount || 3) - Number(usedCount || 0));
+
+  return [
+    '🎄🔄 ALTERNATE DARE REQUESTED! 🔄🎄',
+    '',
+    `Hey @${maHandle} (${maName})!`,
+    `Your Chris Child ${childLine} in "${roomName}" (${roomCode}) isn't comfortable with the dare you gave them and requested an alternate dare:`,
+    '',
+    `❌ PREVIOUS DARE (${dayLabel} · +${xpReward} XP):`,
+    `"${dareTitle}"`,
+    '',
+    `📊 Alternate Dares Used by ${childName}: ${usedCount}/${maxCount} (${remaining} remaining after this)`,
+    '👉 Please open ChrisMaVerse → "My Chris Child" → Dare Forge to provide an alternate dare to your Chris Child!',
+    '🤫 Keep your identity 100% secret until the Christmas Grand Reveal!'
+  ].join('\n');
+}
+
+function formatAlternateDareChildAckDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  dareTitle,
+  dayLabel,
+  usedCount,
+  maxCount
+}) {
+  const remaining = Math.max(0, Number(maxCount || 3) - Number(usedCount || 0));
+  return [
+    '🎄🔄 ALTERNATE DARE REQUEST RECEIVED! 🔄🎄',
+    '',
+    `Hey @${childHandle} (${childName})!`,
+    `Got your request in "${roomName}" (${roomCode})! I've sent a DM to your Secret Chris Ma asking them to provide an alternate dare instead of:`,
+    `"${dareTitle}" (${dayLabel})`,
+    '',
+    `📊 Alternate Dare Quota: ${usedCount}/${maxCount} used (${remaining} remaining).`,
+    '⏳ Hang tight — I will DM you as soon as your Chris Ma sends your new dare!'
+  ].join('\n');
+}
+
+function formatAlternateDareLimitReachedDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  maxCount
+}) {
+  return [
+    '🎄⚠️ ALTERNATE DARE LIMIT REACHED ⚠️🎄',
+    '',
+    `Hey @${childHandle} (${childName})!`,
+    `You've already used all ${maxCount}/${maxCount} alternate dare requests in "${roomName}" (${roomCode}).`,
+    '',
+    '👉 Please complete your current dare and reply "dare completed" right here (or submit in ChrisMaVerse)!'
+  ].join('\n');
+}
+
+function formatAlternateDareAlreadyPendingDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  dareTitle,
+  dayLabel
+}) {
+  return [
+    '🎄⏳ ALTERNATE DARE ALREADY REQUESTED ⏳🎄',
+    '',
+    `Hey @${childHandle} (${childName})!`,
+    `Your alternate dare request in "${roomName}" (${roomCode}) for "${dareTitle}" (${dayLabel}) is already with your Secret Chris Ma!`,
+    '',
+    '⏳ Hang tight — I will DM you as soon as they provide your alternate dare!'
+  ].join('\n');
 }
 
 function formatDareSubmittedAckDM({
@@ -534,12 +650,32 @@ async function sendChildFormattedDM({ childHandle, isBot, formatter, payload }) 
   return sendMessageDM({ targetHandle: cleanHandle, isBot, messageText });
 }
 
-async function sendDareDM({ roomName, roomCode, childName, childHandle, isBot, dareTitle, dayLabel, xpReward }) {
+async function sendDareDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  isBot,
+  dareTitle,
+  dayLabel,
+  xpReward,
+  isAlternate = false,
+  alternateDaresRemaining = 3
+}) {
   return sendChildFormattedDM({
     childHandle,
     isBot,
     formatter: formatDareDM,
-    payload: { roomName, roomCode, childName, dareTitle, dayLabel, xpReward }
+    payload: {
+      roomName,
+      roomCode,
+      childName,
+      dareTitle,
+      dayLabel,
+      xpReward,
+      isAlternate,
+      alternateDaresRemaining
+    }
   });
 }
 
@@ -578,6 +714,94 @@ async function sendDareRedoDM({
     isBot,
     formatter: formatDareRedoDM,
     payload: { roomName, roomCode, childName, dareTitle, dayLabel, xpReward, hostFeedback }
+  });
+}
+
+async function sendAlternateDareRequestMaDM({
+  roomName,
+  roomCode,
+  maName,
+  maHandle,
+  isBot,
+  childName,
+  childHandle,
+  childIsBot,
+  dareTitle,
+  dayLabel,
+  xpReward,
+  usedCount,
+  maxCount
+}) {
+  const cleanHandle = normalizeInstagramHandle(maHandle);
+  if (!cleanHandle) {
+    return { status: 'skipped', detail: 'Chris Ma has not added an Instagram handle.' };
+  }
+  const messageText = formatAlternateDareRequestMaDM({
+    roomName,
+    roomCode,
+    maName,
+    maHandle: cleanHandle,
+    childName,
+    childHandle,
+    childIsBot,
+    dareTitle,
+    dayLabel,
+    xpReward,
+    usedCount,
+    maxCount
+  });
+  return sendMessageDM({ targetHandle: cleanHandle, isBot, messageText });
+}
+
+async function sendAlternateDareChildAckDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  isBot,
+  dareTitle,
+  dayLabel,
+  usedCount,
+  maxCount
+}) {
+  return sendChildFormattedDM({
+    childHandle,
+    isBot,
+    formatter: formatAlternateDareChildAckDM,
+    payload: { roomName, roomCode, childName, dareTitle, dayLabel, usedCount, maxCount }
+  });
+}
+
+async function sendAlternateDareLimitReachedDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  isBot,
+  maxCount
+}) {
+  return sendChildFormattedDM({
+    childHandle,
+    isBot,
+    formatter: formatAlternateDareLimitReachedDM,
+    payload: { roomName, roomCode, childName, maxCount }
+  });
+}
+
+async function sendAlternateDareAlreadyPendingDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  isBot,
+  dareTitle,
+  dayLabel
+}) {
+  return sendChildFormattedDM({
+    childHandle,
+    isBot,
+    formatter: formatAlternateDareAlreadyPendingDM,
+    payload: { roomName, roomCode, childName, dareTitle, dayLabel }
   });
 }
 
@@ -747,6 +971,29 @@ async function sendBulkReminderDMs(rawTasks) {
   }
 }
 
+function isAlternateDareRequestDMText(rawText) {
+  const normalized = String(rawText || '')
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return false;
+  if (!/\balternat(?:e|ive)\s+dare\b/.test(normalized)) {
+    return false;
+  }
+  if (
+    /\b(?:no|not|don't|dont|didn't|didnt|never|without)\s+(?:(?:want|need|like|require)\s+)?(?:an?\s+|any\s+)?alternat(?:e|ive)\s+dare\b/.test(
+      normalized
+    )
+  ) {
+    return false;
+  }
+  if (/\balternat(?:e|ive)\s+dare\s+(?:is\s+)?not\s+(?:needed|required|necessary)\b/.test(normalized)) {
+    return false;
+  }
+  return true;
+}
+
 function isDareCompletedDMText(rawText) {
   const normalized = String(rawText || '')
     .toLowerCase()
@@ -842,12 +1089,21 @@ module.exports = {
   sendDareCompletedDM,
   sendDareRedoDM,
   sendDareSubmittedAckDM,
+  sendAlternateDareRequestMaDM,
+  sendAlternateDareChildAckDM,
+  sendAlternateDareLimitReachedDM,
+  sendAlternateDareAlreadyPendingDM,
   sendWelcomeAndRulesDM,
   formatMaDareReminderDM,
   formatChildDareReminderDM,
   formatDareCompletedDM,
   formatDareRedoDM,
   formatDareSubmittedAckDM,
+  formatAlternateDareRequestMaDM,
+  formatAlternateDareChildAckDM,
+  formatAlternateDareLimitReachedDM,
+  formatAlternateDareAlreadyPendingDM,
+  isAlternateDareRequestDMText,
   isDareCompletedDMText,
   fetchIncomingInstagramDMs,
   sendBulkReminderDMs,

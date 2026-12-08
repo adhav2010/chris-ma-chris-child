@@ -360,7 +360,15 @@
     return Math.max(0, nextMs - Date.now());
   }
 
+  function getPendingAlternateTaskForMyChild() {
+    const tasks = (roomState && roomState.tasksForMyChild) || [];
+    return tasks.find((t) => t.status === 'alternate_requested') || null;
+  }
+
   function updateDareCooldownUI() {
+    const altBanner = document.getElementById('alternate-dare-request-banner');
+    const altSubtext = document.getElementById('alternate-dare-request-subtext');
+    const altQuota = document.getElementById('alternate-dare-child-quota');
     const banner = document.getElementById('dare-cooldown-banner');
     const timerEl = document.getElementById('dare-cooldown-timer');
     const subtextEl = document.getElementById('dare-cooldown-subtext');
@@ -371,8 +379,21 @@
     const submitBtn = document.getElementById('btn-assign-dare-submit');
     if (!banner || !submitBtn) return;
 
+    const pendingAlt = getPendingAlternateTaskForMyChild();
     const remainingMs = getDareCooldownRemainingMs();
-    const locked = remainingMs > 0;
+    const locked = remainingMs > 0 && !pendingAlt;
+
+    if (altBanner) {
+      altBanner.classList.toggle('hidden', !pendingAlt);
+      if (pendingAlt) {
+        const used = roomState?.myChrisChild?.alternateDaresUsed ?? 0;
+        const max = roomState?.myChrisChild?.maxAlternateDares ?? 3;
+        if (altQuota) altQuota.textContent = `${used}/${max} used`;
+        if (altSubtext) {
+          altSubtext.innerHTML = `Your Chris Child wasn't comfortable with <strong>"${escapeHtml(pendingAlt.title)}"</strong>. Send an alternate dare below (bypasses daily cooldown).`;
+        }
+      }
+    }
 
     banner.classList.toggle('hidden', !locked);
 
@@ -389,7 +410,10 @@
     submitBtn.classList.toggle('opacity-50', locked);
     submitBtn.classList.toggle('cursor-not-allowed', locked);
 
-    if (locked) {
+    if (pendingAlt) {
+      submitBtn.dataset.cooldownLocked = '0';
+      submitBtn.textContent = 'Send Alternate Dare Anonymously 🔄';
+    } else if (locked) {
       const totalSecs = Math.ceil(remainingMs / 1000);
       const hrs = Math.floor(totalSecs / 3600);
       const mins = Math.floor((totalSecs % 3600) / 60);
@@ -405,7 +429,7 @@
       }
       submitBtn.dataset.cooldownLocked = '1';
       submitBtn.textContent = `⏳ Next Dare Unlocks in ${pad(hrs)}h ${pad(mins)}m ${pad(secs)}s`;
-    } else if (submitBtn.dataset.cooldownLocked === '1') {
+    } else {
       submitBtn.dataset.cooldownLocked = '0';
       submitBtn.textContent = 'Send Secret Dare Anonymously 🎭';
       if (dayInput && document.activeElement !== dayInput && roomState?.seasonStartedAt) {
@@ -750,6 +774,21 @@
     const proofNote = noteEl ? noteEl.value.trim() : 'Completed! 🎉';
     socket.emit('submit_dare', { taskId, proofNote: proofNote || 'Completed! 🎉' });
     playSound('win');
+  };
+
+  window.requestAlternateDare = function (taskId) {
+    if (!socket || !roomState || !roomState.me) return;
+    const remaining = roomState.me.alternateDaresRemaining ?? 0;
+    const max = roomState.me.maxAlternateDares ?? 3;
+    if (remaining <= 0) {
+      showToast(`You have already used all ${max}/${max} alternate dare requests!`, 'error');
+      return;
+    }
+    if (!confirm(`Not comfortable with this dare? Request an alternate dare from your Secret Chris Ma? (${remaining}/${max} requests remaining)`)) {
+      return;
+    }
+    socket.emit('request_alternate_dare', { taskId });
+    playSound('click');
   };
 
   window.hostVerifyDare = function (taskId, decision) {
@@ -1458,11 +1497,15 @@
       tasksList.innerHTML = tasks.map((t) => {
         const statusStyles = {
           pending: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
+          alternate_requested: 'bg-orange-500/20 text-orange-300 border-orange-500/40 animate-pulse',
+          replaced: 'bg-slate-700/40 text-slate-400 border-slate-600/40',
           submitted: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40 animate-pulse',
           approved: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
         };
         const statusLabels = {
           pending: 'Waiting on Child',
+          alternate_requested: 'Alternate Dare Requested 🔄',
+          replaced: 'Replaced by Alternate Dare',
           submitted: 'Submitted · Waiting Host Verification',
           approved: `Verified & Completed (+${t.xpReward} XP)`
         };
@@ -1479,16 +1522,26 @@
           igBadge = `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-pink-300 border border-pink-500/20" title="${escapeHtml(t.igDetail || '')}">📸 IG Preview (${escapeHtml(igTarget)})</span>`;
         }
 
+        const altBadge = t.isAlternate
+          ? '<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">🔄 Alternate Dare</span>'
+          : '';
+
         return `
-          <div class="p-4 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-2.5">
+          <div class="p-4 rounded-2xl bg-slate-900/80 border ${t.status === 'alternate_requested' ? 'border-orange-500/50' : 'border-slate-800'} ${t.status === 'replaced' ? 'opacity-65' : ''} space-y-2.5">
             <div class="flex items-center justify-between gap-2 flex-wrap">
               <div class="flex items-center gap-1.5 flex-wrap">
                 <span class="text-[10px] font-mono uppercase px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300">${escapeHtml(t.dayLabel)} · ${t.xpReward} XP</span>
+                ${altBadge}
                 ${igBadge}
               </div>
               <span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${statusStyles[t.status] || statusStyles.pending}">${statusLabels[t.status] || t.status}</span>
             </div>
-            <div class="text-sm font-bold text-white">${escapeHtml(t.title)}</div>
+            <div class="text-sm font-bold text-white ${t.status === 'replaced' ? 'line-through text-slate-400' : ''}">${escapeHtml(t.title)}</div>
+            ${t.status === 'alternate_requested' && roomState.phase === 'playing' ? `
+              <div class="text-[11px] text-orange-200 bg-orange-950/40 border border-orange-700/40 px-3 py-2 rounded-xl">
+                🔄 Your Chris Child requested an alternate dare${t.alternateRequestedVia === 'instagram_dm' ? ' via Instagram DM' : ''}! Use the Dare Forge above to send a replacement dare.
+              </div>
+            ` : ''}
             ${t.proofNote ? `<div class="text-xs text-indigo-200 bg-indigo-950/50 border border-indigo-800/50 p-2.5 rounded-xl"><strong>Child's Proof:</strong> ${escapeHtml(t.proofNote)}</div>` : ''}
             ${t.status === 'submitted' && roomState.phase === 'playing' ? `
               <div class="text-[11px] text-amber-200 bg-amber-950/40 border border-amber-700/40 px-3 py-2 rounded-xl">
@@ -1529,6 +1582,24 @@
       ? `Current Guess: <strong class="text-emerald-300">${escapeHtml(guessPlayer.avatar)} ${escapeHtml(guessPlayer.name)}</strong>`
       : 'Current Guess: <strong class="text-amber-300">Not Locked Yet</strong>';
 
+    // Alternate dare quota banner
+    const altRemaining = roomState.me?.alternateDaresRemaining ?? 3;
+    const altMax = roomState.me?.maxAlternateDares ?? 3;
+    const altQuotaPill = document.getElementById('my-alternate-dare-quota-pill');
+    if (altQuotaPill) {
+      altQuotaPill.textContent = `Alternate Dares: ${altRemaining} / ${altMax} Left`;
+      altQuotaPill.className = altRemaining > 0
+        ? 'text-[10px] font-mono px-2.5 py-0.5 rounded-full bg-orange-500/15 text-orange-300 border border-orange-500/30'
+        : 'text-[10px] font-mono px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700';
+    }
+    const altHintEl = document.getElementById('my-alternate-dare-hint');
+    if (altHintEl) {
+      const igHandle = roomState.instagramStatus?.officialHandle || 'chrismachrischild';
+      altHintEl.innerHTML = altRemaining > 0
+        ? `Not comfortable with a dare? Reply <code class="px-1.5 py-0.5 rounded bg-slate-900 text-pink-300 font-mono">alternate dare</code> to <strong>@${escapeHtml(igHandle)}</strong> on Instagram DM or click Alternate Dare below (${altRemaining}/${altMax} left total).`
+        : `You have used all ${altMax}/${altMax} alternate dare requests for this season.`;
+    }
+
     // Tasks from my Chris Ma
     const list = document.getElementById('tasks-from-ma-list');
     const tasks = [...(roomState.tasksFromMyMa || [])].reverse();
@@ -1540,20 +1611,39 @@
           ? `<span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">Verified &amp; Completed (+${t.xpReward} XP) 🏆</span>`
           : t.status === 'submitted'
             ? '<span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">Waiting for Host Verification 🔍</span>'
-            : '<span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-pink-500/20 text-pink-300 border border-pink-500/40">Action Needed</span>';
+            : t.status === 'alternate_requested'
+              ? '<span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-orange-500/20 text-orange-300 border border-orange-500/40 animate-pulse">Alternate Dare Requested 🔄</span>'
+              : t.status === 'replaced'
+                ? '<span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-slate-700/40 text-slate-400 border border-slate-600/40">Replaced 🔄</span>'
+                : '<span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-pink-500/20 text-pink-300 border border-pink-500/40">Action Needed</span>';
+
+        const altPill = t.isAlternate
+          ? '<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">🔄 Alternate Dare</span>'
+          : '';
 
         return `
-          <div class="p-4 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-2.5">
+          <div class="p-4 rounded-2xl bg-slate-900/80 border ${t.status === 'alternate_requested' ? 'border-orange-500/45' : 'border-slate-800'} ${t.status === 'replaced' ? 'opacity-65' : ''} space-y-2.5">
             <div class="flex items-center justify-between gap-2 flex-wrap">
-              <span class="text-[10px] font-mono uppercase px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300">${escapeHtml(t.dayLabel)} · ${t.xpReward} XP</span>
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="text-[10px] font-mono uppercase px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300">${escapeHtml(t.dayLabel)} · ${t.xpReward} XP</span>
+                ${altPill}
+              </div>
               ${badge}
             </div>
-            <div class="text-sm font-bold text-white">${escapeHtml(t.title)}</div>
+            <div class="text-sm font-bold text-white ${t.status === 'replaced' ? 'line-through text-slate-400' : ''}">${escapeHtml(t.title)}</div>
             ${t.maFeedback ? `<div class="text-xs text-amber-200 bg-amber-950/40 border border-amber-700/40 p-2.5 rounded-xl"><strong>Chris Ma says:</strong> ${escapeHtml(t.maFeedback)}</div>` : ''}
+            ${t.status === 'alternate_requested' ? `
+              <div class="text-[11px] text-orange-200 bg-orange-950/40 border border-orange-700/40 px-3 py-2 rounded-xl">
+                ⏳ Alternate dare request sent to your Secret Chris Ma! You will be notified as soon as they send a replacement dare.
+              </div>
+            ` : ''}
             ${t.status === 'pending' && roomState.phase === 'playing' ? `
               <div class="flex flex-col sm:flex-row gap-2 pt-1">
                 <input type="text" id="proof-note-${t.id}" placeholder="Add a funny note or proof (e.g. Done in class!)" class="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white">
                 <button onclick="submitDareCompletion('${t.id}')" class="px-4 py-2 rounded-xl btn-glow-primary text-white text-xs font-bold transition shrink-0">I Did It! ✅</button>
+                ${altRemaining > 0
+                  ? `<button type="button" onclick="requestAlternateDare('${t.id}')" class="px-3.5 py-2 rounded-xl bg-orange-600/20 hover:bg-orange-600/35 border border-orange-500/40 text-orange-200 text-xs font-bold transition shrink-0">Alternate Dare 🔄 (${altRemaining} left)</button>`
+                  : `<span class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-slate-500 text-[11px] font-mono shrink-0 text-center">0/${altMax} Alternates Left</span>`}
               </div>
             ` : ''}
           </div>
@@ -1827,7 +1917,8 @@
     document.getElementById('assign-dare-form').addEventListener('submit', (e) => {
       e.preventDefault();
       if (!socket) return;
-      if (getDareCooldownRemainingMs() > 0) {
+      const pendingAlt = getPendingAlternateTaskForMyChild();
+      if (getDareCooldownRemainingMs() > 0 && !pendingAlt) {
         showToast('Daily dare cooldown is active — wait until the timer resets!', 'error');
         return;
       }
@@ -1844,7 +1935,12 @@
       });
       titleInput.value = '';
       playSound('win');
-      showToast('Secret dare sent anonymously to your Chris Child! 🎭', 'success');
+      showToast(
+        pendingAlt
+          ? 'Alternate dare sent anonymously to your Chris Child! 🔄'
+          : 'Secret dare sent anonymously to your Chris Child! 🎭',
+        'success'
+      );
     });
 
     document.getElementById('ma-to-child-form').addEventListener('submit', (e) => {

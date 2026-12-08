@@ -17,9 +17,14 @@ const {
   sendDareCompletedDM,
   sendDareRedoDM,
   sendDareSubmittedAckDM,
+  sendAlternateDareRequestMaDM,
+  sendAlternateDareChildAckDM,
+  sendAlternateDareLimitReachedDM,
+  sendAlternateDareAlreadyPendingDM,
   sendWelcomeAndRulesDM,
   formatMaDareReminderDM,
   formatChildDareReminderDM,
+  isAlternateDareRequestDMText,
   isDareCompletedDMText,
   fetchIncomingInstagramDMs,
   sendBulkReminderDMs,
@@ -33,6 +38,7 @@ const parsedCooldownHours = rawCooldownEnv === '' ? NaN : Number(rawCooldownEnv)
 const DARE_COOLDOWN_HOURS =
   Number.isFinite(parsedCooldownHours) && parsedCooldownHours >= 0 ? parsedCooldownHours : 24;
 const DARE_COOLDOWN_MS = DARE_COOLDOWN_HOURS * 60 * 60 * 1000;
+const MAX_ALTERNATE_DARES = 3;
 
 const rawAutoReminderEnv = (process.env.AUTO_DARE_REMINDERS_ENABLED || 'true').trim().toLowerCase();
 const AUTO_DARE_REMINDERS_ENABLED = !['false', '0', 'no', 'off'].includes(rawAutoReminderEnv);
@@ -398,19 +404,27 @@ function formatReminderTimeLabel() {
 }
 
 function getDareCooldownInfo(room, maId, nowMs = Date.now()) {
+  const pendingAlternateCount = (room.tasks || []).filter(
+    (t) => t.maId === maId && t.status === 'alternate_requested'
+  ).length;
+
   if (!maId || DARE_COOLDOWN_MS <= 0) {
     return {
       onCooldown: false,
       cooldownMs: DARE_COOLDOWN_MS,
       lastDareAt: null,
       nextDareAt: null,
-      remainingMs: 0
+      remainingMs: 0,
+      pendingAlternateCount,
+      hasPendingAlternateRequest: pendingAlternateCount > 0
     };
   }
   let latestMs = 0;
   for (const t of room.tasks || []) {
-    if (t.maId !== maId || !t.createdAt) continue;
-    const ms = new Date(t.createdAt).getTime();
+    if (t.maId !== maId) continue;
+    const anchorIso = t.cooldownBaseAt || t.createdAt;
+    if (!anchorIso) continue;
+    const ms = new Date(anchorIso).getTime();
     if (Number.isFinite(ms) && ms > latestMs) {
       latestMs = ms;
     }
@@ -421,7 +435,9 @@ function getDareCooldownInfo(room, maId, nowMs = Date.now()) {
       cooldownMs: DARE_COOLDOWN_MS,
       lastDareAt: null,
       nextDareAt: null,
-      remainingMs: 0
+      remainingMs: 0,
+      pendingAlternateCount,
+      hasPendingAlternateRequest: pendingAlternateCount > 0
     };
   }
   const nextDareMs = latestMs + DARE_COOLDOWN_MS;
@@ -431,7 +447,9 @@ function getDareCooldownInfo(room, maId, nowMs = Date.now()) {
     cooldownMs: DARE_COOLDOWN_MS,
     lastDareAt: new Date(latestMs).toISOString(),
     nextDareAt: new Date(nextDareMs).toISOString(),
-    remainingMs
+    remainingMs,
+    pendingAlternateCount,
+    hasPendingAlternateRequest: pendingAlternateCount > 0
   };
 }
 
@@ -543,6 +561,10 @@ function buildClientState(room, viewerId) {
       status: t.status,
       proofNote: t.proofNote || '',
       maFeedback: t.maFeedback || '',
+      isAlternate: !!t.isAlternate,
+      alternateRequestedAt: t.alternateRequestedAt || null,
+      alternateRequestedVia: t.alternateRequestedVia || '',
+      replacedAt: t.replacedAt || null,
       createdAt: t.createdAt,
       updatedAt: t.updatedAt
     }));
@@ -627,6 +649,9 @@ function buildClientState(room, viewerId) {
           isHost: viewer.id === room.hostId,
           xp: viewer.xp || 0,
           hasPeeked: !!viewer.hasPeeked,
+          alternateDaresUsed: viewer.alternateDaresUsed || 0,
+          maxAlternateDares: MAX_ALTERNATE_DARES,
+          alternateDaresRemaining: Math.max(0, MAX_ALTERNATE_DARES - (viewer.alternateDaresUsed || 0)),
           wishlist: viewer.wishlist || {
             favoriteColor: '',
             favoriteSnack: '',
@@ -643,6 +668,9 @@ function buildClientState(room, viewerId) {
           avatar: myChildPlayer.avatar,
           instagramHandle: myChildPlayer.instagramHandle || '',
           isBot: !!myChildPlayer.isBot,
+          alternateDaresUsed: myChildPlayer.alternateDaresUsed || 0,
+          maxAlternateDares: MAX_ALTERNATE_DARES,
+          alternateDaresRemaining: Math.max(0, MAX_ALTERNATE_DARES - (myChildPlayer.alternateDaresUsed || 0)),
           wishlist: myChildPlayer.wishlist || {}
         }
       : null,
@@ -1117,6 +1145,163 @@ function submitDareCompletion(r, task, child, { proofNote, viaInstagram = false,
   return true;
 }
 
+async function dispatchAlternateDareRequestMaDM(roomObj, maPlayer, childPlayer, dareObj) {
+  if (!roomObj || !maPlayer || !childPlayer || !dareObj) return null;
+  const officialHandle = getInstagramStatus().officialHandle;
+  dareObj.alternateRequestDmStatus = 'sending';
+  dareObj.alternateRequestDmTargetHandle = maPlayer.instagramHandle || '';
+  dareObj.alternateRequestDmDetail = `Sending alternate dare DM from @${officialHandle}...`;
+  saveRooms(false, roomObj.code);
+  broadcastRoomState(roomObj);
+
+  const result = await sendAlternateDareRequestMaDM({
+    roomName: roomObj.name,
+    roomCode: roomObj.code,
+    maName: maPlayer.name,
+    maHandle: maPlayer.instagramHandle,
+    isBot: !!maPlayer.isBot,
+    childName: childPlayer.name,
+    childHandle: childPlayer.instagramHandle,
+    childIsBot: !!childPlayer.isBot,
+    dareTitle: dareObj.title,
+    dayLabel: dareObj.dayLabel,
+    xpReward: dareObj.xpReward,
+    usedCount: childPlayer.alternateDaresUsed || 0,
+    maxCount: MAX_ALTERNATE_DARES
+  });
+
+  const latestRoom = rooms.get(roomObj.code);
+  if (!latestRoom) return result;
+  const targetDare = (latestRoom.tasks || []).find((t) => t.id === dareObj.id);
+  if (targetDare) {
+    targetDare.alternateRequestDmStatus = result.status;
+    targetDare.alternateRequestDmDetail = result.detail;
+    targetDare.alternateRequestDmTargetHandle = maPlayer.instagramHandle || '';
+    saveRooms(false, latestRoom.code);
+    broadcastRoomState(latestRoom);
+  }
+
+  if (result.status === 'sent') {
+    emitToPlayer(latestRoom.code, maPlayer.id, 'toast', {
+      type: 'info',
+      message: `${childPlayer.name} requested an alternate dare — IG DM sent to @${maPlayer.instagramHandle}! 🔄`
+    });
+  } else if (result.status === 'failed') {
+    emitToPlayer(latestRoom.code, maPlayer.id, 'toast', {
+      type: 'error',
+      message: `Alternate dare IG DM failed for @${maPlayer.instagramHandle}: ${result.detail}`
+    });
+  }
+
+  return result;
+}
+
+function requestAlternateDare(
+  r,
+  task,
+  child,
+  { viaInstagram = false, igMessageId = '', igMessageTimestamp = '', dispatchMaDm = true } = {}
+) {
+  if (!r || r.phase !== 'playing' || !task || task.status !== 'pending' || !child) {
+    return { ok: false, reason: 'invalid_state' };
+  }
+
+  const used = child.alternateDaresUsed || 0;
+  if (used >= MAX_ALTERNATE_DARES) {
+    return { ok: false, reason: 'limit_reached', used, max: MAX_ALTERNATE_DARES };
+  }
+
+  const ma = findPlayer(r, task.maId);
+  if (!ma) {
+    return { ok: false, reason: 'no_ma' };
+  }
+
+  const nowIso = new Date().toISOString();
+  child.alternateDaresUsed = used + 1;
+  task.status = 'alternate_requested';
+  task.alternateRequestedAt = nowIso;
+  task.alternateRequestedVia = viaInstagram ? 'instagram_dm' : 'web';
+  if (igMessageId) task.alternateRequestIgMessageId = String(igMessageId);
+  if (igMessageTimestamp) task.alternateRequestIgAt = igMessageTimestamp;
+  task.alternateRequestDmStatus = 'sending';
+  task.alternateRequestDmTargetHandle = ma.instagramHandle || '';
+  task.alternateRequestDmDetail = '';
+  task.updatedAt = nowIso;
+
+  pushFeedItem(r, {
+    type: 'alternate_dare_requested',
+    icon: '🔄',
+    text: `${child.avatar} ${child.name} requested an alternate dare from their Secret Chris Ma (${child.alternateDaresUsed}/${MAX_ALTERNATE_DARES} used).`
+  });
+
+  saveRooms(false, r.code);
+  broadcastRoomState(r);
+
+  emitToPlayer(r.code, ma.id, 'secret_ping', {
+    title: `Alternate Dare Requested by ${child.name} 🔄`,
+    body: `They weren't comfortable with "${task.title}". Open "My Chris Child" → Dare Forge to send an alternate dare!`
+  });
+
+  if (dispatchMaDm) {
+    dispatchAlternateDareRequestMaDM(r, ma, child, task).catch((err) => {
+      console.error('[IG ALT DARE MA DM ERROR]:', err.message);
+    });
+  }
+
+  // If Chris Ma is a demo bot, bot automatically sends an alternate dare after 2.5s!
+  if (ma.isBot) {
+    setTimeout(() => {
+      const cur = rooms.get(r.code);
+      if (!cur || cur.phase !== 'playing') return;
+      const curTask = (cur.tasks || []).find((x) => x.id === task.id);
+      if (!curTask || curTask.status !== 'alternate_requested') return;
+      const curChild = findPlayer(cur, curTask.childId);
+      if (!curChild) return;
+
+      const options = BOT_DARES.filter((d) => d.title !== curTask.title);
+      const dareTemplate = (options.length > 0 ? options : BOT_DARES)[
+        Math.floor(Math.random() * (options.length > 0 ? options.length : BOT_DARES.length))
+      ];
+      const botNowIso = new Date().toISOString();
+      const altDare = {
+        id: 'task_' + uuidv4().slice(0, 8),
+        maId: ma.id,
+        childId: curChild.id,
+        title: dareTemplate.title,
+        dayLabel: curTask.dayLabel || dareTemplate.dayLabel,
+        xpReward: dareTemplate.xpReward,
+        status: 'pending',
+        proofNote: '',
+        maFeedback: '',
+        isAlternate: true,
+        replacedTaskId: curTask.id,
+        cooldownBaseAt: curTask.cooldownBaseAt || curTask.createdAt,
+        createdAt: botNowIso,
+        updatedAt: botNowIso
+      };
+      curTask.status = 'replaced';
+      curTask.replacedAt = botNowIso;
+      curTask.replacedByTaskId = altDare.id;
+      curTask.updatedAt = botNowIso;
+      cur.tasks.push(altDare);
+
+      pushFeedItem(cur, {
+        type: 'dare_assigned',
+        icon: '🔄',
+        text: `Someone's Secret Chris Ma just sent an alternate ${altDare.xpReward} XP dare to ${curChild.name}!`
+      });
+      saveRooms(false, cur.code);
+      broadcastRoomState(cur);
+      emitToPlayer(cur.code, curChild.id, 'secret_ping', {
+        title: 'Alternate Dare from Your Chris Ma! 🔄',
+        body: altDare.title
+      });
+    }, 2500);
+  }
+
+  return { ok: true, used: child.alternateDaresUsed, max: MAX_ALTERNATE_DARES, ma, task };
+}
+
 function recordProcessedIgMessageId(room, msgId) {
   if (!room || !msgId) return false;
   if (!Array.isArray(room.processedIgMessageIds)) {
@@ -1163,12 +1348,45 @@ function pickBestPendingCandidateForDM(candidates, msg) {
   return eligible[0];
 }
 
+function pickBestAlternateWaitingCandidateForDM(candidates, msg) {
+  if (!candidates || candidates.length === 0) return null;
+  const msgTextLower = String(msg.text || '').toLowerCase();
+  const msgMs = msg.timestamp ? new Date(msg.timestamp).getTime() : 0;
+
+  const eligible = candidates
+    .map((c) => {
+      const sinceIso = c.task.alternateRequestedAt || c.task.updatedAt || c.task.createdAt;
+      const sinceMs = sinceIso ? new Date(sinceIso).getTime() : 0;
+      const validTime =
+        !msgMs || !Number.isFinite(msgMs) || !sinceMs || !Number.isFinite(sinceMs) || msgMs >= sinceMs - 5000;
+      return { ...c, sinceMs: Number.isFinite(sinceMs) ? sinceMs : 0, validTime };
+    })
+    .filter((c) => c.task.status === 'alternate_requested' && c.validTime);
+
+  if (eligible.length === 0) return null;
+
+  eligible.sort((a, b) => {
+    const aRoomMatch = msgTextLower.includes(a.room.code.toLowerCase()) ? 1 : 0;
+    const bRoomMatch = msgTextLower.includes(b.room.code.toLowerCase()) ? 1 : 0;
+    if (aRoomMatch !== bRoomMatch) return bRoomMatch - aRoomMatch;
+
+    const aDayMatch = a.task.dayLabel && msgTextLower.includes(a.task.dayLabel.toLowerCase()) ? 1 : 0;
+    const bDayMatch = b.task.dayLabel && msgTextLower.includes(b.task.dayLabel.toLowerCase()) ? 1 : 0;
+    if (aDayMatch !== bDayMatch) return bDayMatch - aDayMatch;
+
+    return b.sinceMs - a.sinceMs;
+  });
+
+  return eligible[0];
+}
+
 async function runInstagramDareCompletionSync({ targetRoomCode = null } = {}) {
   const targetRooms = targetRoomCode
     ? [rooms.get(targetRoomCode)].filter((r) => r && r.phase === 'playing' && !r.isDemoRoom)
     : Array.from(rooms.values()).filter((r) => r && r.phase === 'playing' && !r.isDemoRoom);
 
   const candidates = [];
+  const altWaitingCandidates = [];
   const seenSet = new Set();
 
   for (const room of targetRooms) {
@@ -1177,25 +1395,33 @@ async function runInstagramDareCompletionSync({ targetRoomCode = null } = {}) {
     }
     for (const task of room.tasks || []) {
       if (task.submittedIgMessageId) seenSet.add(String(task.submittedIgMessageId));
-      if (task.status !== 'pending') continue;
+      if (task.alternateRequestIgMessageId) seenSet.add(String(task.alternateRequestIgMessageId));
+      if (task.status !== 'pending' && task.status !== 'alternate_requested') continue;
       const child = findPlayer(room, task.childId);
       if (!child || child.isBot) continue;
       const handle = normalizeInstagramHandle(child.instagramHandle);
       if (!handle || handle.endsWith('.demo') || !isValidInstagramHandle(handle)) continue;
-      candidates.push({ room, task, child, handle });
+      if (task.status === 'pending') {
+        candidates.push({ room, task, child, handle });
+      } else {
+        altWaitingCandidates.push({ room, task, child, handle });
+      }
     }
   }
 
-  if (candidates.length === 0) {
+  if (candidates.length === 0 && altWaitingCandidates.length === 0) {
     return {
       status: 'skipped',
       detail: 'No pending dares waiting for Instagram replies.',
       submittedCount: 0,
+      alternateRequestCount: 0,
       threadsChecked: 0
     };
   }
 
-  const handles = Array.from(new Set(candidates.map((c) => c.handle)));
+  const handles = Array.from(
+    new Set([...candidates, ...altWaitingCandidates].map((c) => c.handle))
+  );
   const fetchResult = await fetchIncomingInstagramDMs({
     handles,
     seenMessageIds: Array.from(seenSet)
@@ -1206,28 +1432,80 @@ async function runInstagramDareCompletionSync({ targetRoomCode = null } = {}) {
       status: fetchResult.status,
       detail: fetchResult.detail,
       submittedCount: 0,
+      alternateRequestCount: 0,
       threadsChecked: fetchResult.threadsChecked || 0
     };
   }
 
   let submittedCount = 0;
+  let alternateRequestCount = 0;
   const dirtyRooms = new Set();
   const ackQueue = [];
+  const altMaDmQueue = [];
+  const altChildAckQueue = [];
+  const altLimitQueue = [];
+  const altAlreadyPendingQueue = [];
 
   for (const msg of fetchResult.messages || []) {
     const senderHandle = normalizeInstagramHandle(msg.username);
-    const matchingHandleCandidates = candidates.filter((c) => c.handle === senderHandle);
+    const matchingPending = candidates.filter((c) => c.handle === senderHandle);
+    const matchingWaiting = altWaitingCandidates.filter((c) => c.handle === senderHandle);
 
     // Record this message ID across rooms watching this participant so it won't be re-processed
-    for (const c of matchingHandleCandidates) {
+    for (const c of [...matchingPending, ...matchingWaiting]) {
       if (recordProcessedIgMessageId(c.room, msg.id)) {
         dirtyRooms.add(c.room.code);
       }
     }
 
+    if (isAlternateDareRequestDMText(msg.text)) {
+      const chosen = pickBestPendingCandidateForDM(matchingPending, msg);
+      if (chosen) {
+        const res = requestAlternateDare(chosen.room, chosen.task, chosen.child, {
+          viaInstagram: true,
+          igMessageId: msg.id,
+          igMessageTimestamp: msg.timestamp || new Date().toISOString(),
+          dispatchMaDm: false
+        });
+        if (res.ok) {
+          alternateRequestCount += 1;
+          dirtyRooms.add(chosen.room.code);
+          altMaDmQueue.push({
+            room: chosen.room,
+            ma: res.ma,
+            child: chosen.child,
+            task: chosen.task
+          });
+          altChildAckQueue.push({
+            room: chosen.room,
+            child: chosen.child,
+            task: chosen.task,
+            usedCount: res.used,
+            maxCount: res.max
+          });
+        } else if (res.reason === 'limit_reached') {
+          altLimitQueue.push({
+            room: chosen.room,
+            child: chosen.child,
+            maxCount: res.max
+          });
+        }
+      } else {
+        const waiting = pickBestAlternateWaitingCandidateForDM(matchingWaiting, msg);
+        if (waiting) {
+          altAlreadyPendingQueue.push({
+            room: waiting.room,
+            child: waiting.child,
+            task: waiting.task
+          });
+        }
+      }
+      continue;
+    }
+
     if (!isDareCompletedDMText(msg.text)) continue;
 
-    const chosen = pickBestPendingCandidateForDM(matchingHandleCandidates, msg);
+    const chosen = pickBestPendingCandidateForDM(matchingPending, msg);
     if (!chosen) continue;
 
     const proofSnippet = msg.text.length > 120 ? `${msg.text.slice(0, 117)}...` : msg.text;
@@ -1270,10 +1548,68 @@ async function runInstagramDareCompletionSync({ targetRoomCode = null } = {}) {
     }
   }
 
+  for (const item of altMaDmQueue) {
+    try {
+      await dispatchAlternateDareRequestMaDM(item.room, item.ma, item.child, item.task);
+    } catch (err) {
+      console.error('[IG ALT DARE MA DM ERROR]:', err.message);
+    }
+  }
+
+  for (const item of altChildAckQueue) {
+    try {
+      await sendAlternateDareChildAckDM({
+        roomName: item.room.name,
+        roomCode: item.room.code,
+        childName: item.child.name,
+        childHandle: item.child.instagramHandle,
+        isBot: !!item.child.isBot,
+        dareTitle: item.task.title,
+        dayLabel: item.task.dayLabel,
+        usedCount: item.usedCount,
+        maxCount: item.maxCount
+      });
+    } catch (err) {
+      console.error('[IG ALT DARE CHILD ACK DM ERROR]:', err.message);
+    }
+  }
+
+  for (const item of altLimitQueue) {
+    try {
+      await sendAlternateDareLimitReachedDM({
+        roomName: item.room.name,
+        roomCode: item.room.code,
+        childName: item.child.name,
+        childHandle: item.child.instagramHandle,
+        isBot: !!item.child.isBot,
+        maxCount: item.maxCount
+      });
+    } catch (err) {
+      console.error('[IG ALT DARE LIMIT DM ERROR]:', err.message);
+    }
+  }
+
+  for (const item of altAlreadyPendingQueue) {
+    try {
+      await sendAlternateDareAlreadyPendingDM({
+        roomName: item.room.name,
+        roomCode: item.room.code,
+        childName: item.child.name,
+        childHandle: item.child.instagramHandle,
+        isBot: !!item.child.isBot,
+        dareTitle: item.task.title,
+        dayLabel: item.task.dayLabel
+      });
+    } catch (err) {
+      console.error('[IG ALT DARE WAITING DM ERROR]:', err.message);
+    }
+  }
+
   return {
     status: 'done',
     detail: fetchResult.detail,
     submittedCount,
+    alternateRequestCount,
     threadsChecked: fetchResult.threadsChecked || 0,
     errors: fetchResult.errors || []
   };
@@ -1420,6 +1756,7 @@ app.post('/api/rooms/create', async (req, res) => {
     xp: 50,
     daresCompleted: 0,
     daresAssigned: 0,
+    alternateDaresUsed: 0,
     hasPeeked: false,
     wishlist: {
       favoriteColor: '',
@@ -1526,6 +1863,7 @@ app.post('/api/rooms/join', async (req, res) => {
     xp: 50,
     daresCompleted: 0,
     daresAssigned: 0,
+    alternateDaresUsed: 0,
     hasPeeked: false,
     wishlist: {
       favoriteColor: '',
@@ -1570,6 +1908,7 @@ app.post('/api/rooms/demo', async (req, res) => {
     xp: 50,
     daresCompleted: 0,
     daresAssigned: 0,
+    alternateDaresUsed: 0,
     hasPeeked: false,
     wishlist: {
       favoriteColor: 'Indigo & Neon',
@@ -1597,6 +1936,7 @@ app.post('/api/rooms/demo', async (req, res) => {
     xp: 50,
     daresCompleted: 0,
     daresAssigned: 0,
+    alternateDaresUsed: 0,
     hasPeeked: false,
     wishlist: {
       favoriteColor: b.color,
@@ -1915,6 +2255,7 @@ io.on('connection', (socket) => {
     r.lastReminderSummary = null;
     r.players.forEach((p) => {
       p.hasPeeked = false;
+      p.alternateDaresUsed = 0;
     });
 
     pushFeedItem(r, {
@@ -1957,6 +2298,7 @@ io.on('connection', (socket) => {
     r.lastReminderSummary = null;
     r.players.forEach((p) => {
       p.hasPeeked = false;
+      p.alternateDaresUsed = 0;
     });
 
     pushFeedItem(r, {
@@ -2056,7 +2398,9 @@ io.on('connection', (socket) => {
       isBot: !!childPlayer.isBot,
       dareTitle: dareObj.title,
       dayLabel: dareObj.dayLabel,
-      xpReward: dareObj.xpReward
+      xpReward: dareObj.xpReward,
+      isAlternate: !!dareObj.isAlternate,
+      alternateDaresRemaining: Math.max(0, MAX_ALTERNATE_DARES - (childPlayer.alternateDaresUsed || 0))
     });
 
     const latestRoom = rooms.get(roomObj.code);
@@ -2178,7 +2522,7 @@ io.on('connection', (socket) => {
     return dispatchHostDareOutcomeInstagramDM(roomObj, childPlayer, dareObj, notifyHostId, 'redo');
   }
 
-  // Chris Ma assigns a Secret Dare to their Chris Child
+  // Chris Ma assigns a Secret Dare to their Chris Child (or fulfills an alternate dare request)
   socket.on('assign_dare', ({ title, dayLabel, xpReward }) => {
     const r = rooms.get(socket.roomCode);
     if (!r || r.phase !== 'playing') return;
@@ -2188,8 +2532,12 @@ io.on('connection', (socket) => {
     const child = findPlayer(r, childId);
     if (!ma || !child) return;
 
+    const pendingAltTask = (r.tasks || []).find(
+      (t) => t.maId === ma.id && t.childId === child.id && t.status === 'alternate_requested'
+    );
+
     const cooldown = getDareCooldownInfo(r, ma.id);
-    if (cooldown.onCooldown) {
+    if (cooldown.onCooldown && !pendingAltTask) {
       return socket.emit('toast', {
         type: 'error',
         message: `Daily dare cooldown active! Next dare unlocks in ${formatRemainingDuration(cooldown.remainingMs)}.`
@@ -2201,38 +2549,55 @@ io.on('connection', (socket) => {
       return socket.emit('toast', { type: 'error', message: 'Please write a dare or pick one from the roulette!' });
     }
 
+    const nowIso = new Date().toISOString();
     const allowedXP = [25, 50, 100].includes(Number(xpReward)) ? Number(xpReward) : 50;
     const dare = {
       id: 'task_' + uuidv4().slice(0, 8),
       maId: ma.id,
       childId: child.id,
       title: cleanTitle,
-      dayLabel: String(dayLabel || 'Secret Dare').trim().slice(0, 24) || 'Secret Dare',
+      dayLabel:
+        String(dayLabel || (pendingAltTask ? pendingAltTask.dayLabel : 'Secret Dare') || 'Secret Dare')
+          .trim()
+          .slice(0, 24) || 'Secret Dare',
       xpReward: allowedXP,
       status: 'pending',
       proofNote: '',
       maFeedback: '',
+      isAlternate: Boolean(pendingAltTask),
+      replacedTaskId: pendingAltTask ? pendingAltTask.id : null,
+      cooldownBaseAt: pendingAltTask ? pendingAltTask.cooldownBaseAt || pendingAltTask.createdAt : nowIso,
       igStatus: 'sending',
       igTargetHandle: child.instagramHandle || '',
       igDetail: '',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      createdAt: nowIso,
+      updatedAt: nowIso
     };
 
+    if (pendingAltTask) {
+      pendingAltTask.status = 'replaced';
+      pendingAltTask.replacedAt = nowIso;
+      pendingAltTask.replacedByTaskId = dare.id;
+      pendingAltTask.updatedAt = nowIso;
+    } else {
+      ma.daresAssigned = (ma.daresAssigned || 0) + 1;
+      ma.xp = (ma.xp || 0) + 10;
+    }
+
     r.tasks.push(dare);
-    ma.daresAssigned = (ma.daresAssigned || 0) + 1;
-    ma.xp = (ma.xp || 0) + 10;
 
     pushFeedItem(r, {
       type: 'dare_assigned',
-      icon: '🎭',
-      text: `Someone's Secret Chris Ma just sent a ${allowedXP} XP dare to ${child.name}!`
+      icon: pendingAltTask ? '🔄' : '🎭',
+      text: pendingAltTask
+        ? `Someone's Secret Chris Ma sent an alternate ${allowedXP} XP dare to ${child.name}!`
+        : `Someone's Secret Chris Ma just sent a ${allowedXP} XP dare to ${child.name}!`
     });
 
     saveRooms(false, r.code);
     broadcastRoomState(r);
     emitToPlayer(r.code, child.id, 'secret_ping', {
-      title: 'New Dare from Your Chris Ma! 🎭',
+      title: pendingAltTask ? 'Alternate Dare from Your Chris Ma! 🔄' : 'New Dare from Your Chris Ma! 🎭',
       body: cleanTitle
     });
 
@@ -2387,17 +2752,22 @@ io.on('connection', (socket) => {
       });
     }
     r.lastManualIgReplySyncAt = now;
-    socket.emit('toast', { type: 'info', message: 'Checking Instagram DMs for "dare completed" replies...' });
+    socket.emit('toast', { type: 'info', message: 'Checking Instagram DMs for "dare completed" & "alternate dare" replies...' });
 
     try {
       const result = await syncIncomingInstagramDareCompletions({ targetRoomCode: r.code });
       if (result.status === 'done') {
+        const subCount = result.submittedCount || 0;
+        const altCount = result.alternateRequestCount || 0;
+        const parts = [];
+        if (subCount > 0) parts.push(`${subCount} dare completion(s)`);
+        if (altCount > 0) parts.push(`${altCount} alternate dare request(s)`);
         socket.emit('toast', {
-          type: result.submittedCount > 0 ? 'success' : 'info',
+          type: parts.length > 0 ? 'success' : 'info',
           message:
-            result.submittedCount > 0
-              ? `Synced ${result.submittedCount} dare completion(s) from Instagram DMs! 🔍`
-              : 'Checked Instagram DMs — no new "dare completed" replies found.'
+            parts.length > 0
+              ? `Synced ${parts.join(' and ')} from Instagram DMs! 🔍`
+              : 'Checked Instagram DMs — no new "dare completed" or "alternate dare" replies found.'
         });
       } else if (result.status === 'failed') {
         socket.emit('toast', { type: 'error', message: `Failed to check IG replies: ${result.detail}` });
@@ -2426,6 +2796,45 @@ io.on('connection', (socket) => {
         message: 'Submitted! Waiting for the Host to verify your dare completion. 🔍'
       });
     }
+  });
+
+  // Chris Child requests an alternate dare (up to 3 times total)
+  socket.on('request_alternate_dare', ({ taskId }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+    const task = r.tasks.find((t) => t.id === taskId && t.childId === socket.playerId);
+    if (!task) return;
+
+    if (task.status === 'alternate_requested') {
+      return socket.emit('toast', {
+        type: 'info',
+        message: 'Alternate dare already requested! Waiting for your Secret Chris Ma to send a new one.'
+      });
+    }
+    if (task.status !== 'pending') return;
+
+    const child = findPlayer(r, socket.playerId);
+    if (!child) return;
+
+    const res = requestAlternateDare(r, task, child, { viaInstagram: false });
+    if (!res.ok) {
+      if (res.reason === 'limit_reached') {
+        return socket.emit('toast', {
+          type: 'error',
+          message: `You have already used all ${res.max}/${res.max} alternate dare requests!`
+        });
+      }
+      return socket.emit('toast', {
+        type: 'error',
+        message: 'Could not request an alternate dare right now.'
+      });
+    }
+
+    const remaining = Math.max(0, res.max - res.used);
+    socket.emit('toast', {
+      type: 'success',
+      message: `Alternate dare requested! Your Chris Ma has been notified via DM (${remaining}/${res.max} requests left). 🔄`
+    });
   });
 
   function applyTaskApproval(r, task, child, ma, feedback, nowIso) {
@@ -2869,6 +3278,7 @@ io.on('connection', (socket) => {
     r.lastReminderSummary = null;
     r.players.forEach((p) => {
       p.hasPeeked = false;
+      p.alternateDaresUsed = 0;
     });
 
     pushFeedItem(r, {
