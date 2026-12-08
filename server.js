@@ -690,6 +690,7 @@ function buildClientState(room, viewerId) {
                 redoIgTargetHandle: t.redoIgTargetHandle || '',
                 redoIgDetail: t.redoIgDetail || '',
                 redoRequestedAt: t.redoRequestedAt || null,
+                verifiedByHost: !!t.verifiedByHost,
                 verifiedAt: t.verifiedAt || null,
                 createdAt: t.createdAt,
                 updatedAt: t.updatedAt
@@ -702,12 +703,12 @@ function buildClientState(room, viewerId) {
             const recentlyVerified = (room.tasks || [])
               .filter((t) => t.status === 'approved' && t.verifiedByHost)
               .sort((a, b) => new Date(b.verifiedAt || b.updatedAt).getTime() - new Date(a.verifiedAt || a.updatedAt).getTime())
-              .slice(0, 5)
+              .slice(0, 25)
               .map(toHostItem);
             const recentlyRedo = (room.tasks || [])
               .filter((t) => t.status === 'pending' && t.redoRequestedAt)
               .sort((a, b) => new Date(b.redoRequestedAt || b.updatedAt).getTime() - new Date(a.redoRequestedAt || a.updatedAt).getTime())
-              .slice(0, 5)
+              .slice(0, 25)
               .map(toHostItem);
             return { pending, recentlyVerified, recentlyRedo };
           })()
@@ -2427,6 +2428,72 @@ io.on('connection', (socket) => {
     }
   });
 
+  function applyTaskApproval(r, task, child, ma, feedback, nowIso) {
+    task.status = 'approved';
+    task.verifiedByHost = true;
+    task.verifiedAt = nowIso;
+    task.redoRequestedAt = null;
+    task.redoIgStatus = '';
+    task.redoIgTargetHandle = '';
+    task.redoIgDetail = '';
+    task.maFeedback = String(feedback || 'Verified by Host! Dare completed successfully! 🎉')
+      .trim()
+      .slice(0, 140);
+    task.updatedAt = nowIso;
+    child.daresCompleted = (child.daresCompleted || 0) + 1;
+    child.xp = (child.xp || 0) + (Number(task.xpReward) || 0);
+    if (ma) {
+      ma.xp = (ma.xp || 0) + 15;
+    }
+
+    pushFeedItem(r, {
+      type: 'dare_approved',
+      taskId: task.id,
+      icon: '🏆',
+      text: `${child.avatar} ${child.name}'s dare was verified by the Host (+${task.xpReward} XP)!`
+    });
+
+    emitToPlayer(r.code, child.id, 'secret_ping', {
+      title: `Dare Verified & Completed! +${task.xpReward} XP 🏆`,
+      body: task.maFeedback
+    });
+  }
+
+  function revertTaskApproval(r, task, child, ma) {
+    child.daresCompleted = Math.max(0, (child.daresCompleted || 0) - 1);
+    child.xp = Math.max(0, (child.xp || 0) - (Number(task.xpReward) || 0));
+    if (ma) {
+      ma.xp = Math.max(0, (ma.xp || 0) - 15);
+    }
+    if (Array.isArray(r.publicFeed)) {
+      r.publicFeed = r.publicFeed.filter((f) => !(f.type === 'dare_approved' && f.taskId === task.id));
+    }
+    task.verifiedByHost = false;
+    task.verifiedAt = null;
+    task.completionIgStatus = '';
+    task.completionIgTargetHandle = '';
+    task.completionIgDetail = '';
+  }
+
+  function applyTaskRedo(r, task, child, feedback, nowIso, { isEdit = false } = {}) {
+    const defaultNote = isEdit
+      ? 'Host updated verification: needs another try! 😄'
+      : 'Host needs clearer proof — try again! 😄';
+    task.status = 'pending';
+    task.redoRequestedAt = nowIso;
+    task.maFeedback = String(feedback || defaultNote)
+      .trim()
+      .slice(0, 140);
+    task.updatedAt = nowIso;
+
+    emitToPlayer(r.code, child.id, 'secret_ping', {
+      title: isEdit
+        ? 'Host updated dare status: Redo needed 😄'
+        : 'Host sent your dare back for another try 😄',
+      body: task.maFeedback
+    });
+  }
+
   function processHostDareVerification(r, { taskId, decision, feedback }) {
     const task = r.tasks.find((t) => t.id === taskId);
     if (!task) return;
@@ -2434,53 +2501,100 @@ io.on('connection', (socket) => {
     const child = findPlayer(r, task.childId);
     const ma = findPlayer(r, task.maId);
     if (!child) return;
+    const nowIso = new Date().toISOString();
 
     if (decision === 'approve') {
       if (task.status !== 'submitted') return;
-      task.status = 'approved';
-      task.verifiedByHost = true;
-      task.verifiedAt = new Date().toISOString();
-      task.maFeedback = String(feedback || 'Verified by Host! Dare completed successfully! 🎉')
-        .trim()
-        .slice(0, 140);
-      task.updatedAt = new Date().toISOString();
-      child.daresCompleted = (child.daresCompleted || 0) + 1;
-      child.xp = (child.xp || 0) + task.xpReward;
-      if (ma) {
-        ma.xp = (ma.xp || 0) + 15;
-      }
-
-      pushFeedItem(r, {
-        type: 'dare_approved',
-        icon: '🏆',
-        text: `${child.avatar} ${child.name}'s dare was verified by the Host (+${task.xpReward} XP)!`
-      });
-
-      emitToPlayer(r.code, child.id, 'secret_ping', {
-        title: `Dare Verified & Completed! +${task.xpReward} XP 🏆`,
-        body: task.maFeedback
-      });
-
+      applyTaskApproval(r, task, child, ma, feedback, nowIso);
       saveRooms(false, r.code);
       broadcastRoomState(r);
       dispatchDareCompletedInstagramDM(r, child, task, r.hostId);
     } else if (decision === 'retry') {
       if (task.status !== 'submitted') return;
-      task.status = 'pending';
-      task.redoRequestedAt = new Date().toISOString();
-      task.maFeedback = String(feedback || 'Host needs clearer proof — try again! 😄')
-        .trim()
-        .slice(0, 140);
-      task.updatedAt = new Date().toISOString();
-
-      emitToPlayer(r.code, child.id, 'secret_ping', {
-        title: 'Host sent your dare back for another try 😄',
-        body: task.maFeedback
-      });
-
+      applyTaskRedo(r, task, child, feedback, nowIso);
       saveRooms(false, r.code);
       broadcastRoomState(r);
       dispatchDareRedoInstagramDM(r, child, task, r.hostId);
+    }
+  }
+
+  function processHostDareVerificationEdit(r, actorSocket, { taskId, decision, feedback }) {
+    if (!['approve', 'retry', 'pending_review'].includes(decision)) return;
+    const task = r.tasks.find((t) => t.id === taskId);
+    if (!task) return;
+
+    const wasApproved = task.status === 'approved' && Boolean(task.verifiedByHost);
+    const wasRedo = task.status === 'pending' && Boolean(task.redoRequestedAt);
+    if (!wasApproved && !wasRedo) {
+      return actorSocket.emit('toast', {
+        type: 'error',
+        message: 'Only previously verified or redo dares can be edited here.'
+      });
+    }
+
+    const child = findPlayer(r, task.childId);
+    const ma = findPlayer(r, task.maId);
+    if (!child) return;
+
+    const nowIso = new Date().toISOString();
+    const xpValue = Number(task.xpReward) || 0;
+
+    if (decision === 'retry') {
+      if (wasApproved) {
+        revertTaskApproval(r, task, child, ma);
+      }
+      applyTaskRedo(r, task, child, feedback, nowIso, { isEdit: wasApproved });
+      saveRooms(false, r.code);
+      broadcastRoomState(r);
+      actorSocket.emit('toast', {
+        type: 'info',
+        message: wasApproved
+          ? `Changed ${child.name}'s dare to Needs Redo & reverted +${xpValue} XP.`
+          : `Updated redo note for ${child.name}.`
+      });
+      dispatchDareRedoInstagramDM(r, child, task, r.hostId);
+    } else if (decision === 'approve') {
+      if (wasApproved) {
+        task.maFeedback = String(feedback || 'Verified by Host! Dare completed successfully! 🎉')
+          .trim()
+          .slice(0, 140);
+        task.updatedAt = nowIso;
+        saveRooms(false, r.code);
+        broadcastRoomState(r);
+        actorSocket.emit('toast', {
+          type: 'success',
+          message: `Updated verification note for ${child.name}.`
+        });
+      } else {
+        applyTaskApproval(r, task, child, ma, feedback, nowIso);
+        saveRooms(false, r.code);
+        broadcastRoomState(r);
+        actorSocket.emit('toast', {
+          type: 'success',
+          message: `Changed ${child.name}'s dare to Verified & awarded +${xpValue} XP!`
+        });
+        dispatchDareCompletedInstagramDM(r, child, task, r.hostId);
+      }
+    } else if (decision === 'pending_review') {
+      if (wasApproved) {
+        revertTaskApproval(r, task, child, ma);
+      } else {
+        task.redoRequestedAt = null;
+        task.redoIgStatus = '';
+        task.redoIgTargetHandle = '';
+        task.redoIgDetail = '';
+      }
+      task.status = 'submitted';
+      task.maFeedback = '';
+      task.updatedAt = nowIso;
+      saveRooms(false, r.code);
+      broadcastRoomState(r);
+      actorSocket.emit('toast', {
+        type: 'info',
+        message: wasApproved
+          ? `Moved ${child.name}'s dare back to Waiting Verification & reverted +${xpValue} XP.`
+          : `Moved ${child.name}'s dare back to Waiting Verification.`
+      });
     }
   }
 
@@ -2492,6 +2606,16 @@ io.on('connection', (socket) => {
       return socket.emit('toast', { type: 'error', message: 'Only the room host can verify dare completions!' });
     }
     processHostDareVerification(r, { taskId, decision, feedback });
+  });
+
+  // Host edits a previous dare verification decision (e.g. accidentally approved -> Needs Redo)
+  socket.on('host_edit_dare_verification', ({ taskId, decision, feedback }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+    if (r.hostId !== socket.playerId) {
+      return socket.emit('toast', { type: 'error', message: 'Only the room host can edit dare verifications!' });
+    }
+    processHostDareVerificationEdit(r, socket, { taskId, decision, feedback });
   });
 
   // Legacy review_dare routed through Host-only verification
