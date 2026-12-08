@@ -764,6 +764,18 @@
     playSound('click');
   };
 
+  window.retryRedoInstagramDM = function (taskId) {
+    if (!socket || !roomState || !roomState.me?.isHost) return;
+    socket.emit('retry_redo_ig_dm', { taskId });
+    playSound('click');
+  };
+
+  window.syncIgDareReplies = function () {
+    if (!socket || !roomState || !roomState.me?.isHost) return;
+    socket.emit('sync_ig_dare_replies');
+    playSound('click');
+  };
+
   window.reviewDare = function (taskId, decision) {
     if (!socket) return;
     const fbEl = document.getElementById(`feedback-note-${taskId}`);
@@ -1042,9 +1054,10 @@
       const showVerify = isHost && phase === 'playing';
       verifySection.classList.toggle('hidden', !showVerify);
       if (showVerify) {
-        const q = roomState.hostVerificationQueue || { pending: [], recentlyVerified: [] };
+        const q = roomState.hostVerificationQueue || { pending: [], recentlyVerified: [], recentlyRedo: [] };
         const pending = q.pending || [];
         const recent = q.recentlyVerified || [];
+        const recentRedo = q.recentlyRedo || [];
 
         [verifyCountPill, verifyPageCountPill].forEach((pillEl) => {
           if (!pillEl) return;
@@ -1054,28 +1067,34 @@
             : 'px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700';
         });
 
-        const renderCompletionIgBadge = (t) => {
-          const igTarget = t.completionIgTargetHandle ? `@${t.completionIgTargetHandle}` : (t.childInstagramHandle ? `@${t.childInstagramHandle}` : 'IG');
-          if (t.completionIgStatus === 'sent') {
-            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-pink-500/15 text-pink-300 border border-pink-500/30">📸 Completion DM Sent to ${escapeHtml(igTarget)}</span>`;
+        const renderHostOutcomeIgBadge = (t, kind) => {
+          const isRedo = kind === 'redo';
+          const status = isRedo ? t.redoIgStatus : t.completionIgStatus;
+          const targetHandle = isRedo ? t.redoIgTargetHandle : t.completionIgTargetHandle;
+          const detail = isRedo ? t.redoIgDetail : t.completionIgDetail;
+          const label = isRedo ? 'Redo DM' : 'Completion DM';
+          const retryHandler = isRedo ? 'retryRedoInstagramDM' : 'retryCompletionInstagramDM';
+          const igTarget = targetHandle ? `@${targetHandle}` : (t.childInstagramHandle ? `@${t.childInstagramHandle}` : 'IG');
+          if (status === 'sent') {
+            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-pink-500/15 text-pink-300 border border-pink-500/30">📸 ${label} Sent to ${escapeHtml(igTarget)}</span>`;
           }
-          if (t.completionIgStatus === 'sending') {
-            return '<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 animate-pulse">⏳ Sending Completion DM...</span>';
+          if (status === 'sending') {
+            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 animate-pulse">⏳ Sending ${label}...</span>`;
           }
-          if (t.completionIgStatus === 'failed') {
-            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30" title="${escapeHtml(t.completionIgDetail || '')}">⚠️ Completion DM Failed</span> <button type="button" onclick="retryCompletionInstagramDM('${t.id}')" class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-pink-600 hover:bg-pink-500 text-white transition">Retry DM</button>`;
+          if (status === 'failed') {
+            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30" title="${escapeHtml(detail || '')}">⚠️ ${label} Failed</span> <button type="button" onclick="${retryHandler}('${t.id}')" class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-pink-600 hover:bg-pink-500 text-white transition">Retry DM</button>`;
           }
-          if (t.completionIgStatus === 'dry_run') {
-            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-pink-300 border border-pink-500/20" title="${escapeHtml(t.completionIgDetail || '')}">📸 Completion DM Preview (${escapeHtml(igTarget)})</span>`;
+          if (status === 'dry_run') {
+            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-pink-300 border border-pink-500/20" title="${escapeHtml(detail || '')}">📸 ${label} Preview (${escapeHtml(igTarget)})</span>`;
           }
-          if (t.completionIgStatus === 'skipped') {
-            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700" title="${escapeHtml(t.completionIgDetail || '')}">IG Skipped (No handle)</span>`;
+          if (status === 'skipped') {
+            return `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700" title="${escapeHtml(detail || '')}">IG Skipped (No handle)</span>`;
           }
           return '';
         };
 
-        if (pending.length === 0 && recent.length === 0) {
-          verifyList.innerHTML = '<div class="text-xs text-slate-400 py-2">No submitted dares waiting for verification yet. When a Chris Child taps "I Did It! ✅", it will appear right here!</div>';
+        if (pending.length === 0 && recent.length === 0 && recentRedo.length === 0) {
+          verifyList.innerHTML = '<div class="text-xs text-slate-400 py-2">No submitted dares waiting for verification yet. When a Chris Child taps "I Did It! ✅" or replies "dare completed" on Instagram DM, it will appear right here!</div>';
         } else {
           const pendingHtml = pending.map((t) => `
             <div class="p-4 rounded-2xl bg-slate-900/90 border border-amber-500/35 space-y-2.5">
@@ -1085,6 +1104,7 @@
                   <span class="text-xs font-black text-white">${escapeHtml(t.childName)}</span>
                   ${t.childInstagramHandle ? `<span class="text-[10px] font-mono text-pink-300">@${escapeHtml(t.childInstagramHandle)}</span>` : ''}
                   <span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">${escapeHtml(t.dayLabel)} · +${t.xpReward} XP</span>
+                  ${t.submittedVia === 'instagram_dm' ? '<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-pink-500/15 text-pink-300 border border-pink-500/30">📸 Via IG DM</span>' : ''}
                 </div>
                 <span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">Needs Host Verification</span>
               </div>
@@ -1093,7 +1113,7 @@
               <div class="flex flex-col sm:flex-row gap-2 pt-1">
                 <input type="text" id="host-verify-note-${t.id}" placeholder="Optional note (e.g. Verified! Awesome job! 🎉)" class="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white">
                 <button type="button" onclick="hostVerifyDare('${t.id}', 'approve')" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition shrink-0">Verify &amp; Send DM ✅</button>
-                <button type="button" onclick="hostVerifyDare('${t.id}', 'retry')" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition shrink-0">Needs Redo 😄</button>
+                <button type="button" onclick="hostVerifyDare('${t.id}', 'retry')" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition shrink-0">Needs Redo &amp; Send DM 🔄</button>
               </div>
             </div>
           `).join('');
@@ -1110,14 +1130,33 @@
                     <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">Verified ✅ (+${t.xpReward} XP)</span>
                   </div>
                   <div class="flex items-center gap-1.5 flex-wrap">
-                    ${renderCompletionIgBadge(t)}
+                    ${renderHostOutcomeIgBadge(t, 'completion')}
                   </div>
                 </div>
               `).join('')}
             </div>
           ` : '';
 
-          verifyList.innerHTML = pendingHtml + recentHtml;
+          const recentRedoHtml = recentRedo.length > 0 ? `
+            <div class="pt-2 border-t border-slate-800/80 space-y-2">
+              <div class="text-[10px] font-mono uppercase tracking-wider text-slate-400">Recently Sent Back for Redo</div>
+              ${recentRedo.map((t) => `
+                <div class="px-3.5 py-2.5 rounded-2xl bg-slate-900/60 border border-slate-800 flex items-center justify-between gap-2 flex-wrap">
+                  <div class="flex items-center gap-2 min-w-0 flex-wrap">
+                    <span>${escapeHtml(t.childAvatar)}</span>
+                    <span class="text-xs font-bold text-white">${escapeHtml(t.childName)}</span>
+                    <span class="text-[11px] text-slate-400 truncate max-w-[220px]">"${escapeHtml(t.title)}"</span>
+                    <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">Needs Redo 🔄</span>
+                  </div>
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    ${renderHostOutcomeIgBadge(t, 'redo')}
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          ` : '';
+
+          verifyList.innerHTML = pendingHtml + recentHtml + recentRedoHtml;
         }
       }
     }

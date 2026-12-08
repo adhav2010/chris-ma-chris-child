@@ -15,9 +15,13 @@ const {
   getInstagramStatus,
   sendDareDM,
   sendDareCompletedDM,
+  sendDareRedoDM,
+  sendDareSubmittedAckDM,
   sendWelcomeAndRulesDM,
   formatMaDareReminderDM,
   formatChildDareReminderDM,
+  isDareCompletedDMText,
+  fetchIncomingInstagramDMs,
   sendBulkReminderDMs,
   onboardParticipantsOnDraw
 } = require('./services/instagram');
@@ -91,6 +95,15 @@ const DARE_REMINDER_SLOTS = parseReminderSlots(
 const REMINDER_CHECK_INTERVAL_MS = 60 * 1000;
 const AUTO_REMINDER_GRACE_MS = 60 * 60 * 1000; // Wait 1h after chits are drawn before auto-nagging
 const MANUAL_REMINDER_COOLDOWN_MS = 60 * 1000;
+
+const rawAutoIgPollEnv = (process.env.AUTO_IG_DM_POLL_ENABLED || 'true').trim().toLowerCase();
+const AUTO_IG_DM_POLL_ENABLED = !['false', '0', 'no', 'off'].includes(rawAutoIgPollEnv);
+const parsedIgPollSecs = Number((process.env.IG_DM_POLL_INTERVAL_SECONDS || '').trim());
+const IG_DM_POLL_INTERVAL_MS =
+  Number.isFinite(parsedIgPollSecs) && parsedIgPollSecs >= 15
+    ? parsedIgPollSecs * 1000
+    : 60 * 1000;
+const MANUAL_IG_REPLY_SYNC_COOLDOWN_MS = 10 * 1000;
 
 const app = express();
 const server = http.createServer(app);
@@ -667,11 +680,16 @@ function buildClientState(room, viewerId) {
                 dayLabel: t.dayLabel,
                 xpReward: t.xpReward,
                 status: t.status,
+                submittedVia: t.submittedVia || 'web',
                 proofNote: t.proofNote || '',
                 maFeedback: t.maFeedback || '',
                 completionIgStatus: t.completionIgStatus || '',
                 completionIgTargetHandle: t.completionIgTargetHandle || '',
                 completionIgDetail: t.completionIgDetail || '',
+                redoIgStatus: t.redoIgStatus || '',
+                redoIgTargetHandle: t.redoIgTargetHandle || '',
+                redoIgDetail: t.redoIgDetail || '',
+                redoRequestedAt: t.redoRequestedAt || null,
                 verifiedAt: t.verifiedAt || null,
                 createdAt: t.createdAt,
                 updatedAt: t.updatedAt
@@ -686,7 +704,12 @@ function buildClientState(room, viewerId) {
               .sort((a, b) => new Date(b.verifiedAt || b.updatedAt).getTime() - new Date(a.verifiedAt || a.updatedAt).getTime())
               .slice(0, 5)
               .map(toHostItem);
-            return { pending, recentlyVerified };
+            const recentlyRedo = (room.tasks || [])
+              .filter((t) => t.status === 'pending' && t.redoRequestedAt)
+              .sort((a, b) => new Date(b.redoRequestedAt || b.updatedAt).getTime() - new Date(a.redoRequestedAt || a.updatedAt).getTime())
+              .slice(0, 5)
+              .map(toHostItem);
+            return { pending, recentlyVerified, recentlyRedo };
           })()
         : null,
     myChrisMaRevealed: room.phase === 'revealed' && myMaId ? findPlayer(room, myMaId) : null,
@@ -1049,6 +1072,220 @@ async function runScheduledDailyReminders(nowMs = Date.now()) {
       console.error(`[AUTO REMINDER ERROR] Room ${room.code}:`, err.message);
     }
   }
+}
+
+let igReplyPollTimer = null;
+let activeIgReplySyncPromise = null;
+
+function submitDareCompletion(r, task, child, { proofNote, viaInstagram = false, igMessageId = '', igMessageTimestamp = '' } = {}) {
+  if (!r || r.phase !== 'playing' || !task || task.status !== 'pending' || !child) {
+    return false;
+  }
+
+  task.status = 'submitted';
+  task.submittedVia = viaInstagram ? 'instagram_dm' : 'web';
+  task.proofNote = String(proofNote || (viaInstagram ? 'Submitted via Instagram DM! 📸' : 'Completed! 🎉'))
+    .trim()
+    .slice(0, 180);
+  if (igMessageId) task.submittedIgMessageId = String(igMessageId);
+  if (igMessageTimestamp) task.submittedIgAt = igMessageTimestamp;
+  task.updatedAt = new Date().toISOString();
+
+  pushFeedItem(r, {
+    type: 'dare_submitted',
+    icon: viaInstagram ? '📸' : '⚡',
+    text: viaInstagram
+      ? `${child.avatar} ${child.name} replied "dare completed" via Instagram DM for their "${task.dayLabel}" dare! (Waiting for Host verification)`
+      : `${child.avatar} ${child.name} says they completed their "${task.dayLabel}" dare! (Waiting for Host verification)`
+  });
+
+  saveRooms(false, r.code);
+  broadcastRoomState(r);
+
+  emitToPlayer(r.code, r.hostId, 'secret_ping', {
+    title: `Host Verification Needed: ${child.name} 🔍`,
+    body: `"${task.title}" — ${viaInstagram ? 'IG DM: ' : 'Proof: '}${task.proofNote}`
+  });
+  if (task.maId && task.maId !== r.hostId) {
+    emitToPlayer(r.code, task.maId, 'secret_ping', {
+      title: `${child.name} submitted their dare! ✅`,
+      body: `${task.proofNote} (Waiting for Host verification)`
+    });
+  }
+
+  return true;
+}
+
+function recordProcessedIgMessageId(room, msgId) {
+  if (!room || !msgId) return false;
+  if (!Array.isArray(room.processedIgMessageIds)) {
+    room.processedIgMessageIds = [];
+  }
+  const idStr = String(msgId);
+  if (room.processedIgMessageIds.includes(idStr)) return false;
+  room.processedIgMessageIds.push(idStr);
+  if (room.processedIgMessageIds.length > 300) {
+    room.processedIgMessageIds = room.processedIgMessageIds.slice(-300);
+  }
+  return true;
+}
+
+function pickBestPendingCandidateForDM(candidates, msg) {
+  if (!candidates || candidates.length === 0) return null;
+  const msgTextLower = String(msg.text || '').toLowerCase();
+  const msgMs = msg.timestamp ? new Date(msg.timestamp).getTime() : 0;
+
+  const eligible = candidates
+    .map((c) => {
+      const sinceIso = c.task.redoRequestedAt || c.task.createdAt;
+      const sinceMs = sinceIso ? new Date(sinceIso).getTime() : 0;
+      const validTime =
+        !msgMs || !Number.isFinite(msgMs) || !sinceMs || !Number.isFinite(sinceMs) || msgMs >= sinceMs - 5000;
+      return { ...c, sinceMs: Number.isFinite(sinceMs) ? sinceMs : 0, validTime };
+    })
+    .filter((c) => c.task.status === 'pending' && c.validTime);
+
+  if (eligible.length === 0) return null;
+
+  eligible.sort((a, b) => {
+    const aRoomMatch = msgTextLower.includes(a.room.code.toLowerCase()) ? 1 : 0;
+    const bRoomMatch = msgTextLower.includes(b.room.code.toLowerCase()) ? 1 : 0;
+    if (aRoomMatch !== bRoomMatch) return bRoomMatch - aRoomMatch;
+
+    const aDayMatch = a.task.dayLabel && msgTextLower.includes(a.task.dayLabel.toLowerCase()) ? 1 : 0;
+    const bDayMatch = b.task.dayLabel && msgTextLower.includes(b.task.dayLabel.toLowerCase()) ? 1 : 0;
+    if (aDayMatch !== bDayMatch) return bDayMatch - aDayMatch;
+
+    return b.sinceMs - a.sinceMs;
+  });
+
+  return eligible[0];
+}
+
+async function runInstagramDareCompletionSync({ targetRoomCode = null } = {}) {
+  const targetRooms = targetRoomCode
+    ? [rooms.get(targetRoomCode)].filter((r) => r && r.phase === 'playing' && !r.isDemoRoom)
+    : Array.from(rooms.values()).filter((r) => r && r.phase === 'playing' && !r.isDemoRoom);
+
+  const candidates = [];
+  const seenSet = new Set();
+
+  for (const room of targetRooms) {
+    for (const mid of room.processedIgMessageIds || []) {
+      if (mid) seenSet.add(String(mid));
+    }
+    for (const task of room.tasks || []) {
+      if (task.submittedIgMessageId) seenSet.add(String(task.submittedIgMessageId));
+      if (task.status !== 'pending') continue;
+      const child = findPlayer(room, task.childId);
+      if (!child || child.isBot) continue;
+      const handle = normalizeInstagramHandle(child.instagramHandle);
+      if (!handle || handle.endsWith('.demo') || !isValidInstagramHandle(handle)) continue;
+      candidates.push({ room, task, child, handle });
+    }
+  }
+
+  if (candidates.length === 0) {
+    return {
+      status: 'skipped',
+      detail: 'No pending dares waiting for Instagram replies.',
+      submittedCount: 0,
+      threadsChecked: 0
+    };
+  }
+
+  const handles = Array.from(new Set(candidates.map((c) => c.handle)));
+  const fetchResult = await fetchIncomingInstagramDMs({
+    handles,
+    seenMessageIds: Array.from(seenSet)
+  });
+
+  if (fetchResult.status !== 'done') {
+    return {
+      status: fetchResult.status,
+      detail: fetchResult.detail,
+      submittedCount: 0,
+      threadsChecked: fetchResult.threadsChecked || 0
+    };
+  }
+
+  let submittedCount = 0;
+  const dirtyRooms = new Set();
+  const ackQueue = [];
+
+  for (const msg of fetchResult.messages || []) {
+    const senderHandle = normalizeInstagramHandle(msg.username);
+    const matchingHandleCandidates = candidates.filter((c) => c.handle === senderHandle);
+
+    // Record this message ID across rooms watching this participant so it won't be re-processed
+    for (const c of matchingHandleCandidates) {
+      if (recordProcessedIgMessageId(c.room, msg.id)) {
+        dirtyRooms.add(c.room.code);
+      }
+    }
+
+    if (!isDareCompletedDMText(msg.text)) continue;
+
+    const chosen = pickBestPendingCandidateForDM(matchingHandleCandidates, msg);
+    if (!chosen) continue;
+
+    const proofSnippet = msg.text.length > 120 ? `${msg.text.slice(0, 117)}...` : msg.text;
+    const submitted = submitDareCompletion(chosen.room, chosen.task, chosen.child, {
+      proofNote: `IG DM: "${proofSnippet}"`,
+      viaInstagram: true,
+      igMessageId: msg.id,
+      igMessageTimestamp: msg.timestamp || new Date().toISOString()
+    });
+
+    if (submitted) {
+      submittedCount += 1;
+      dirtyRooms.add(chosen.room.code);
+      ackQueue.push({
+        room: chosen.room,
+        task: chosen.task,
+        child: chosen.child
+      });
+    }
+  }
+
+  for (const code of dirtyRooms) {
+    saveRooms(false, code);
+  }
+
+  for (const item of ackQueue) {
+    try {
+      await sendDareSubmittedAckDM({
+        roomName: item.room.name,
+        roomCode: item.room.code,
+        childName: item.child.name,
+        childHandle: item.child.instagramHandle,
+        isBot: !!item.child.isBot,
+        dareTitle: item.task.title,
+        dayLabel: item.task.dayLabel,
+        xpReward: item.task.xpReward
+      });
+    } catch (err) {
+      console.error('[IG ACK DM ERROR]:', err.message);
+    }
+  }
+
+  return {
+    status: 'done',
+    detail: fetchResult.detail,
+    submittedCount,
+    threadsChecked: fetchResult.threadsChecked || 0,
+    errors: fetchResult.errors || []
+  };
+}
+
+function syncIncomingInstagramDareCompletions(options = {}) {
+  if (activeIgReplySyncPromise) {
+    return activeIgReplySyncPromise;
+  }
+  activeIgReplySyncPromise = runInstagramDareCompletionSync(options).finally(() => {
+    activeIgReplySyncPromise = null;
+  });
+  return activeIgReplySyncPromise;
 }
 
 // Bot simulation helpers for Solo / Demo mode
@@ -1847,15 +2084,43 @@ io.on('connection', (socket) => {
     }
   }
 
-  async function dispatchDareCompletedInstagramDM(roomObj, childPlayer, dareObj, notifyHostId) {
-    dareObj.completionIgStatus = 'sending';
-    dareObj.completionIgTargetHandle = childPlayer.instagramHandle || '';
-    dareObj.completionIgDetail =
-      'Sending completion Instagram DM from @' + getInstagramStatus().officialHandle + '...';
+  const HOST_OUTCOME_DM_CONFIG = {
+    completed: {
+      statusKey: 'completionIgStatus',
+      handleKey: 'completionIgTargetHandle',
+      detailKey: 'completionIgDetail',
+      sendingDetail: (officialHandle) => `Sending completion Instagram DM from @${officialHandle}...`,
+      send: sendDareCompletedDM,
+      sentToast: (officialHandle, target) => `Completion DM sent from @${officialHandle} to @${target}! 🎉`,
+      failedToast: (target, detail) => `Completion IG DM failed for @${target}: ${detail}`,
+      dryRunToast: (target) => `Dare verified! Completion DM previewed for @${target}.`,
+      skippedToast: (detail) => `Dare verified! (${detail})`
+    },
+    redo: {
+      statusKey: 'redoIgStatus',
+      handleKey: 'redoIgTargetHandle',
+      detailKey: 'redoIgDetail',
+      sendingDetail: (officialHandle) => `Sending redo Instagram DM from @${officialHandle}...`,
+      send: sendDareRedoDM,
+      sentToast: (officialHandle, target) => `Redo DM sent from @${officialHandle} to @${target}! 🔄`,
+      failedToast: (target, detail) => `Redo IG DM failed for @${target}: ${detail}`,
+      dryRunToast: (target) => `Dare sent back for redo! Redo DM previewed for @${target}.`,
+      skippedToast: (detail) => `Dare sent back for redo! (${detail})`
+    }
+  };
+
+  async function dispatchHostDareOutcomeInstagramDM(roomObj, childPlayer, dareObj, notifyHostId, outcome) {
+    const cfg = HOST_OUTCOME_DM_CONFIG[outcome];
+    if (!cfg) return;
+
+    const officialHandle = getInstagramStatus().officialHandle;
+    dareObj[cfg.statusKey] = 'sending';
+    dareObj[cfg.handleKey] = childPlayer.instagramHandle || '';
+    dareObj[cfg.detailKey] = cfg.sendingDetail(officialHandle);
     saveRooms(false, roomObj.code);
     broadcastRoomState(roomObj);
 
-    const result = await sendDareCompletedDM({
+    const result = await cfg.send({
       roomName: roomObj.name,
       roomCode: roomObj.code,
       childName: childPlayer.name,
@@ -1872,35 +2137,44 @@ io.on('connection', (socket) => {
     const targetDare = (latestRoom.tasks || []).find((t) => t.id === dareObj.id);
     if (!targetDare) return;
 
-    targetDare.completionIgStatus = result.status;
-    targetDare.completionIgDetail = result.detail;
-    targetDare.completionIgTargetHandle = childPlayer.instagramHandle || '';
+    targetDare[cfg.statusKey] = result.status;
+    targetDare[cfg.detailKey] = result.detail;
+    targetDare[cfg.handleKey] = childPlayer.instagramHandle || '';
     saveRooms(false, latestRoom.code);
     broadcastRoomState(latestRoom);
 
     if (notifyHostId) {
+      const targetLabel = childPlayer.instagramHandle || childPlayer.name;
       if (result.status === 'sent') {
         emitToPlayer(latestRoom.code, notifyHostId, 'toast', {
           type: 'success',
-          message: `Completion DM sent from @${getInstagramStatus().officialHandle} to @${childPlayer.instagramHandle}! 🎉`
+          message: cfg.sentToast(getInstagramStatus().officialHandle, childPlayer.instagramHandle)
         });
       } else if (result.status === 'failed') {
         emitToPlayer(latestRoom.code, notifyHostId, 'toast', {
           type: 'error',
-          message: `Completion IG DM failed for @${childPlayer.instagramHandle}: ${result.detail}`
+          message: cfg.failedToast(childPlayer.instagramHandle, result.detail)
         });
       } else if (result.status === 'dry_run') {
         emitToPlayer(latestRoom.code, notifyHostId, 'toast', {
           type: 'info',
-          message: `Dare verified! Completion DM previewed for @${childPlayer.instagramHandle || childPlayer.name}.`
+          message: cfg.dryRunToast(targetLabel)
         });
       } else if (result.status === 'skipped') {
         emitToPlayer(latestRoom.code, notifyHostId, 'toast', {
           type: 'info',
-          message: `Dare verified! (${result.detail})`
+          message: cfg.skippedToast(result.detail)
         });
       }
     }
+  }
+
+  function dispatchDareCompletedInstagramDM(roomObj, childPlayer, dareObj, notifyHostId) {
+    return dispatchHostDareOutcomeInstagramDM(roomObj, childPlayer, dareObj, notifyHostId, 'completed');
+  }
+
+  function dispatchDareRedoInstagramDM(roomObj, childPlayer, dareObj, notifyHostId) {
+    return dispatchHostDareOutcomeInstagramDM(roomObj, childPlayer, dareObj, notifyHostId, 'redo');
   }
 
   // Chris Ma assigns a Secret Dare to their Chris Child
@@ -2007,6 +2281,17 @@ io.on('connection', (socket) => {
     dispatchDareCompletedInstagramDM(r, child, task, socket.playerId);
   });
 
+  // Host retries redo Instagram DM for a sent-back dare
+  socket.on('retry_redo_ig_dm', ({ taskId }) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing' || r.hostId !== socket.playerId) return;
+    const task = r.tasks.find((t) => t.id === taskId && t.status === 'pending' && t.redoRequestedAt);
+    if (!task) return;
+    const child = findPlayer(r, task.childId);
+    if (!child) return;
+    dispatchDareRedoInstagramDM(r, child, task, socket.playerId);
+  });
+
   // Resend Welcome & Chris Child assignment DM to the requesting player
   socket.on('resend_my_welcome_dm', () => {
     const r = rooms.get(socket.roomCode);
@@ -2082,6 +2367,47 @@ io.on('connection', (socket) => {
     dispatchRoomDareReminders(r, { target: cleanTarget, source: 'manual', notifyHostId: r.hostId });
   });
 
+  // Host manually syncs incoming Instagram DMs for "dare completed" replies
+  socket.on('sync_ig_dare_replies', async () => {
+    const r = rooms.get(socket.roomCode);
+    if (!r || r.phase !== 'playing') return;
+    if (r.hostId !== socket.playerId) {
+      return socket.emit('toast', { type: 'error', message: 'Only the room host can sync Instagram dare replies!' });
+    }
+
+    const now = Date.now();
+    if (r.lastManualIgReplySyncAt && now - r.lastManualIgReplySyncAt < MANUAL_IG_REPLY_SYNC_COOLDOWN_MS) {
+      const waitSecs = Math.ceil(
+        (MANUAL_IG_REPLY_SYNC_COOLDOWN_MS - (now - r.lastManualIgReplySyncAt)) / 1000
+      );
+      return socket.emit('toast', {
+        type: 'info',
+        message: `Please wait ${waitSecs}s before checking IG replies again.`
+      });
+    }
+    r.lastManualIgReplySyncAt = now;
+    socket.emit('toast', { type: 'info', message: 'Checking Instagram DMs for "dare completed" replies...' });
+
+    try {
+      const result = await syncIncomingInstagramDareCompletions({ targetRoomCode: r.code });
+      if (result.status === 'done') {
+        socket.emit('toast', {
+          type: result.submittedCount > 0 ? 'success' : 'info',
+          message:
+            result.submittedCount > 0
+              ? `Synced ${result.submittedCount} dare completion(s) from Instagram DMs! 🔍`
+              : 'Checked Instagram DMs — no new "dare completed" replies found.'
+        });
+      } else if (result.status === 'failed') {
+        socket.emit('toast', { type: 'error', message: `Failed to check IG replies: ${result.detail}` });
+      } else {
+        socket.emit('toast', { type: 'info', message: result.detail });
+      }
+    } catch (err) {
+      socket.emit('toast', { type: 'error', message: `Failed to check IG replies: ${err.message}` });
+    }
+  });
+
   // Chris Child submits dare completion (waits for Host verification)
   socket.on('submit_dare', ({ taskId, proofNote }) => {
     const r = rooms.get(socket.roomCode);
@@ -2091,31 +2417,12 @@ io.on('connection', (socket) => {
 
     const child = findPlayer(r, socket.playerId);
     if (!child) return;
-    task.status = 'submitted';
-    task.proofNote = String(proofNote || 'Completed! 🎉').trim().slice(0, 180);
-    task.updatedAt = new Date().toISOString();
 
-    pushFeedItem(r, {
-      type: 'dare_submitted',
-      icon: '⚡',
-      text: `${child.avatar} ${child.name} says they completed their "${task.dayLabel}" dare! (Waiting for Host verification)`
-    });
-
-    saveRooms(false, r.code);
-    broadcastRoomState(r);
-    socket.emit('toast', {
-      type: 'info',
-      message: 'Submitted! Waiting for the Host to verify your dare completion. 🔍'
-    });
-
-    emitToPlayer(r.code, r.hostId, 'secret_ping', {
-      title: `Host Verification Needed: ${child.name} 🔍`,
-      body: `"${task.title}" — Proof: ${task.proofNote}`
-    });
-    if (task.maId && task.maId !== r.hostId) {
-      emitToPlayer(r.code, task.maId, 'secret_ping', {
-        title: `${child.name} submitted their dare! ✅`,
-        body: `${task.proofNote} (Waiting for Host verification)`
+    const ok = submitDareCompletion(r, task, child, { proofNote, viaInstagram: false });
+    if (ok) {
+      socket.emit('toast', {
+        type: 'info',
+        message: 'Submitted! Waiting for the Host to verify your dare completion. 🔍'
       });
     }
   });
@@ -2160,6 +2467,7 @@ io.on('connection', (socket) => {
     } else if (decision === 'retry') {
       if (task.status !== 'submitted') return;
       task.status = 'pending';
+      task.redoRequestedAt = new Date().toISOString();
       task.maFeedback = String(feedback || 'Host needs clearer proof — try again! 😄')
         .trim()
         .slice(0, 140);
@@ -2172,6 +2480,7 @@ io.on('connection', (socket) => {
 
       saveRooms(false, r.code);
       broadcastRoomState(r);
+      dispatchDareRedoInstagramDM(r, child, task, r.hostId);
     }
   }
 
@@ -2484,6 +2793,18 @@ initStorage().then(() => {
         );
       }, REMINDER_CHECK_INTERVAL_MS);
     }
+
+    const igStatus = getInstagramStatus();
+    if (AUTO_IG_DM_POLL_ENABLED && igStatus.mode === 'instagrapi' && igStatus.configured) {
+      console.log(
+        `📥 Auto-checking Instagram DM "dare completed" replies every ${Math.round(IG_DM_POLL_INTERVAL_MS / 1000)}s`
+      );
+      igReplyPollTimer = setInterval(() => {
+        syncIncomingInstagramDareCompletions().catch((err) =>
+          console.error('[IG REPLY POLL ERROR]:', err.message)
+        );
+      }, IG_DM_POLL_INTERVAL_MS);
+    }
   });
 });
 
@@ -2492,6 +2813,10 @@ async function gracefulShutdown(signal) {
   if (reminderSchedulerTimer) {
     clearInterval(reminderSchedulerTimer);
     reminderSchedulerTimer = null;
+  }
+  if (igReplyPollTimer) {
+    clearInterval(igReplyPollTimer);
+    igReplyPollTimer = null;
   }
   try {
     if (saveTimer) {

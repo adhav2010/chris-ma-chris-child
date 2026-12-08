@@ -49,9 +49,37 @@ function formatDareDM({ roomName, roomCode, childName, childHandle, dareTitle, d
     `🔥 DARE (${dayLabel} · +${xpReward} XP):`,
     `"${dareTitle}"`,
     '',
-    '👉 Complete it and submit your proof in ChrisMaVerse to claim your XP!',
+    '👉 Complete it and reply "dare completed" right here (or submit in ChrisMaVerse) for Host verification!',
     '🤫 Do not ask me who your Chris Ma is... my lips are sealed!'
   ].join('\n');
+}
+
+function formatDareOutcomeDM({
+  header,
+  introLine,
+  sectionLabel,
+  footerLine,
+  childName,
+  childHandle,
+  dareTitle,
+  dayLabel,
+  xpReward,
+  hostFeedback
+}) {
+  const lines = [
+    header,
+    '',
+    `Hey @${childHandle} (${childName})!`,
+    introLine,
+    '',
+    `${sectionLabel} (${dayLabel} · +${xpReward} XP):`,
+    `"${dareTitle}"`
+  ];
+  if (hostFeedback) {
+    lines.push('', `💬 Host Note: "${hostFeedback}"`);
+  }
+  lines.push('', footerLine);
+  return lines.join('\n');
 }
 
 function formatDareCompletedDM({
@@ -64,23 +92,64 @@ function formatDareCompletedDM({
   xpReward,
   hostFeedback
 }) {
-  const lines = [
-    '🎄🏆 DARE COMPLETED SUCCESSFULLY! 🏆🎄',
+  return formatDareOutcomeDM({
+    header: '🎄🏆 DARE COMPLETED SUCCESSFULLY! 🏆🎄',
+    introLine: `Awesome job! The Host has verified your dare in "${roomName}" (${roomCode}) — your dare is completed successfully!`,
+    sectionLabel: '✅ VERIFIED DARE',
+    footerLine: `🎁 You earned +${xpReward} XP! Keep playing until the Christmas Grand Reveal!`,
+    childName,
+    childHandle,
+    dareTitle,
+    dayLabel,
+    xpReward,
+    hostFeedback
+  });
+}
+
+function formatDareRedoDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  dareTitle,
+  dayLabel,
+  xpReward,
+  hostFeedback
+}) {
+  return formatDareOutcomeDM({
+    header: '🎄🔄 DARE NEEDS A REDO! 🔄🎄',
+    introLine: `The Host reviewed your dare submission in "${roomName}" (${roomCode}) and asked for another try!`,
+    sectionLabel: '🔄 REDO REQUESTED',
+    footerLine: '👉 Please redo the dare and reply "dare completed" here (or submit in ChrisMaVerse) to claim your XP!',
+    childName,
+    childHandle,
+    dareTitle,
+    dayLabel,
+    xpReward,
+    hostFeedback
+  });
+}
+
+function formatDareSubmittedAckDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  dareTitle,
+  dayLabel,
+  xpReward
+}) {
+  return [
+    '🎄🔍 DARE RECEIVED FOR VERIFICATION! 🔍🎄',
     '',
     `Hey @${childHandle} (${childName})!`,
-    `Awesome job! The Host has verified your dare in "${roomName}" (${roomCode}) — your dare is completed successfully!`,
+    `Got your DM! Your dare in "${roomName}" (${roomCode}) has been sent to the Host for verification:`,
     '',
-    `✅ VERIFIED DARE (${dayLabel} · +${xpReward} XP):`,
-    `"${dareTitle}"`
-  ];
-  if (hostFeedback) {
-    lines.push('', `💬 Host Note: "${hostFeedback}"`);
-  }
-  lines.push(
+    `⚡ SUBMITTED DARE (${dayLabel} · +${xpReward} XP):`,
+    `"${dareTitle}"`,
     '',
-    `🎁 You earned +${xpReward} XP! Keep playing until the Christmas Grand Reveal!`
-  );
-  return lines.join('\n');
+    '⏳ Hang tight — I will DM you as soon as the Host verifies it!'
+  ].join('\n');
 }
 
 function formatWelcomeAndRulesDM({
@@ -181,7 +250,7 @@ function formatChildDareReminderDM({
   }
   lines.push(
     '',
-    '👉 Complete it and tap "I Did It! ✅" in ChrisMaVerse ("My Chris Ma" tab) to claim your XP!',
+    '👉 Complete it and reply "dare completed" right here (or tap "I Did It! ✅" in ChrisMaVerse) to claim your XP!',
     '🤫 Your Secret Chris Ma is waiting to review it!'
   );
   return lines.join('\n');
@@ -456,21 +525,22 @@ async function sendMessageDM({ targetHandle, isBot, messageText }) {
   }
 }
 
-async function sendDareDM({ roomName, roomCode, childName, childHandle, isBot, dareTitle, dayLabel, xpReward }) {
+async function sendChildFormattedDM({ childHandle, isBot, formatter, payload }) {
   const cleanHandle = normalizeInstagramHandle(childHandle);
   if (!cleanHandle) {
     return { status: 'skipped', detail: 'Chris Child has not added an Instagram handle.' };
   }
-  const messageText = formatDareDM({
-    roomName,
-    roomCode,
-    childName,
-    childHandle: cleanHandle,
-    dareTitle,
-    dayLabel,
-    xpReward
-  });
+  const messageText = formatter({ ...payload, childHandle: cleanHandle });
   return sendMessageDM({ targetHandle: cleanHandle, isBot, messageText });
+}
+
+async function sendDareDM({ roomName, roomCode, childName, childHandle, isBot, dareTitle, dayLabel, xpReward }) {
+  return sendChildFormattedDM({
+    childHandle,
+    isBot,
+    formatter: formatDareDM,
+    payload: { roomName, roomCode, childName, dareTitle, dayLabel, xpReward }
+  });
 }
 
 async function sendDareCompletedDM({
@@ -484,21 +554,49 @@ async function sendDareCompletedDM({
   xpReward,
   hostFeedback
 }) {
-  const cleanHandle = normalizeInstagramHandle(childHandle);
-  if (!cleanHandle) {
-    return { status: 'skipped', detail: 'Chris Child has not added an Instagram handle.' };
-  }
-  const messageText = formatDareCompletedDM({
-    roomName,
-    roomCode,
-    childName,
-    childHandle: cleanHandle,
-    dareTitle,
-    dayLabel,
-    xpReward,
-    hostFeedback
+  return sendChildFormattedDM({
+    childHandle,
+    isBot,
+    formatter: formatDareCompletedDM,
+    payload: { roomName, roomCode, childName, dareTitle, dayLabel, xpReward, hostFeedback }
   });
-  return sendMessageDM({ targetHandle: cleanHandle, isBot, messageText });
+}
+
+async function sendDareRedoDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  isBot,
+  dareTitle,
+  dayLabel,
+  xpReward,
+  hostFeedback
+}) {
+  return sendChildFormattedDM({
+    childHandle,
+    isBot,
+    formatter: formatDareRedoDM,
+    payload: { roomName, roomCode, childName, dareTitle, dayLabel, xpReward, hostFeedback }
+  });
+}
+
+async function sendDareSubmittedAckDM({
+  roomName,
+  roomCode,
+  childName,
+  childHandle,
+  isBot,
+  dareTitle,
+  dayLabel,
+  xpReward
+}) {
+  return sendChildFormattedDM({
+    childHandle,
+    isBot,
+    formatter: formatDareSubmittedAckDM,
+    payload: { roomName, roomCode, childName, dareTitle, dayLabel, xpReward }
+  });
 }
 
 async function sendWelcomeAndRulesDM({
@@ -649,16 +747,109 @@ async function sendBulkReminderDMs(rawTasks) {
   }
 }
 
+function isDareCompletedDMText(rawText) {
+  const normalized = String(rawText || '')
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return false;
+  if (/\b(not|didn't|didnt|haven't|havent|cannot|can't|cant|never|yet)\b/.test(normalized)) {
+    return false;
+  }
+  return (
+    /\bdare\s+(?:is\s+)?(?:complet(?:e|ed)|done|finished)\b/.test(normalized) ||
+    /\b(?:complet(?:e|ed)|done|finished)\s+(?:with\s+)?(?:the\s+|my\s+)?dare\b/.test(normalized)
+  );
+}
+
+async function fetchIncomingInstagramDMs({ handles = [], seenMessageIds = [], threadLimit = 25 } = {}) {
+  const cleanHandles = Array.from(
+    new Set(
+      (handles || [])
+        .map(normalizeInstagramHandle)
+        .filter((h) => h && !h.endsWith('.demo') && isValidInstagramHandle(h))
+    )
+  );
+
+  if (cleanHandles.length === 0) {
+    return {
+      status: 'skipped',
+      detail: 'No active participant Instagram handles with pending dares.',
+      messages: [],
+      threadsChecked: 0,
+      errors: []
+    };
+  }
+
+  const { mode, configured, officialHandle } = getInstagramStatus();
+
+  if (mode === 'dry_run' || !configured) {
+    return {
+      status: 'dry_run',
+      detail: `Dry-Run mode: reading participant replies requires IG_MODE=instagrapi with credentials.`,
+      messages: [],
+      threadsChecked: 0,
+      errors: []
+    };
+  }
+
+  if (mode !== 'instagrapi') {
+    return {
+      status: 'unsupported',
+      detail: `Reading DM replies automatically is only supported in IG_MODE=instagrapi (current mode: ${mode}).`,
+      messages: [],
+      threadsChecked: 0,
+      errors: []
+    };
+  }
+
+  try {
+    const { stdout } = await runInstagrapiScript(
+      'read_ig_dare_completions.py',
+      ['--payload-stdin'],
+      JSON.stringify({
+        handles: cleanHandles,
+        seenMessageIds: Array.from(new Set((seenMessageIds || []).map(String))),
+        threadLimit
+      })
+    );
+    const parsed = parseJsonFromStdout(stdout, { messages: [], threadsChecked: 0, errors: [] });
+    return {
+      status: 'done',
+      detail: `@${officialHandle}: checked ${parsed.threadsChecked || 0} thread(s), found ${(parsed.messages || []).length} unread/new message(s).`,
+      messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+      threadsChecked: parsed.threadsChecked || 0,
+      errors: Array.isArray(parsed.errors) ? parsed.errors : []
+    };
+  } catch (err) {
+    console.error('[IG READ DM ERROR]:', err.message);
+    return {
+      status: 'failed',
+      detail: err.message,
+      messages: [],
+      threadsChecked: 0,
+      errors: [err.message]
+    };
+  }
+}
+
 module.exports = {
   normalizeInstagramHandle,
   isValidInstagramHandle,
   getInstagramStatus,
   sendDareDM,
   sendDareCompletedDM,
+  sendDareRedoDM,
+  sendDareSubmittedAckDM,
   sendWelcomeAndRulesDM,
   formatMaDareReminderDM,
   formatChildDareReminderDM,
   formatDareCompletedDM,
+  formatDareRedoDM,
+  formatDareSubmittedAckDM,
+  isDareCompletedDMText,
+  fetchIncomingInstagramDMs,
   sendBulkReminderDMs,
   onboardParticipantsOnDraw,
   autoFollowParticipants

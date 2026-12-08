@@ -440,7 +440,7 @@
                   0 Waiting
                 </span>
               </div>
-              <p class="text-xs text-slate-400 mt-0.5">Verify submitted dares from Chris Children and automatically send their completion Instagram DM.</p>
+              <p class="text-xs text-slate-400 mt-0.5">Verify or request a redo for submitted dares from Chris Children and automatically send their Instagram DM.</p>
             </div>
           </div>
           <button type="button" onclick="switchTab('verify')" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black transition flex items-center justify-center gap-2 shadow-md shrink-0">
@@ -902,12 +902,18 @@
                 </span>
               </div>
               <h2 class="text-2xl sm:text-3xl font-black text-white font-heading mt-2">Verify Completed Dares ✅</h2>
-              <p class="text-xs sm:text-sm text-slate-400 mt-1">Review dares submitted by Chris Children. When you verify a dare, they receive XP and an Instagram DM confirming it was completed successfully!</p>
+              <p class="text-xs sm:text-sm text-slate-400 mt-1">Review dares submitted by Chris Children (on the website or by replying "dare completed" on Instagram DM). Verify to award XP &amp; send a completion DM, or request a redo to notify them via DM!</p>
             </div>
-            <button type="button" onclick="sendDareRemindersNow('both')" class="px-4 py-2.5 rounded-xl bg-amber-600/85 hover:bg-amber-500 border border-amber-400/50 text-white text-xs font-bold transition flex items-center gap-2 shadow-md shrink-0">
-              <i class="fa-solid fa-bell"></i>
-              <span>Send Reminder DMs Now</span>
-            </button>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <button type="button" onclick="syncIgDareReplies()" class="px-4 py-2.5 rounded-xl bg-pink-600/85 hover:bg-pink-500 border border-pink-400/50 text-white text-xs font-bold transition flex items-center gap-2 shadow-md shrink-0">
+                <i class="fa-brands fa-instagram"></i>
+                <span>Check IG Replies</span>
+              </button>
+              <button type="button" onclick="sendDareRemindersNow('both')" class="px-4 py-2.5 rounded-xl bg-amber-600/85 hover:bg-amber-500 border border-amber-400/50 text-white text-xs font-bold transition flex items-center gap-2 shadow-md shrink-0">
+                <i class="fa-solid fa-bell"></i>
+                <span>Send Reminder DMs Now</span>
+              </button>
+            </div>
           </div>
 
           <div id="host-verification-list" class="space-y-3 pt-2 border-t border-slate-800/80"></div>
@@ -952,6 +958,6 @@
     </div>
   </div>
 
-  <script src="/js/app.js?v=20261208"></script>
+  <script src="/js/app.js?v=20261208b"></script>
 </body>
 </html>
