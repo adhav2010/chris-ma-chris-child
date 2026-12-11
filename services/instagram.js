@@ -372,80 +372,6 @@ function formatChildDareReminderDM({
   return lines.join('\n');
 }
 
-function getReminderGroupConfig() {
-  const rawName = process.env.IG_REMINDER_GROUP_NAME;
-  const trimmed = rawName === undefined ? 'Chrismachris' : String(rawName).trim();
-  const lower = trimmed.toLowerCase();
-  const disabled = ['off', 'none', 'false', '0', 'disabled'].includes(lower);
-  const groupName = disabled ? '' : trimmed || 'Chrismachris';
-  const threadId = String(process.env.IG_REMINDER_GROUP_THREAD_ID || '').trim();
-  return {
-    enabled: Boolean(groupName || threadId),
-    groupName,
-    threadId
-  };
-}
-
-function formatParticipantTag(player) {
-  if (!player) return 'Player';
-  const cleanHandle = normalizeInstagramHandle(player.instagramHandle);
-  if (cleanHandle && !player.isBot && !cleanHandle.endsWith('.demo')) {
-    return `${player.name} (@${cleanHandle})`;
-  }
-  return player.name;
-}
-
-function formatGroupDareReminderAnnouncement({
-  roomName,
-  roomCode,
-  maReminders = [],
-  childReminders = [],
-  target = 'both'
-}) {
-  const includeMa = target === 'both' || target === 'ma';
-  const includeChild = target === 'both' || target === 'child';
-
-  const lines = [
-    '🎄⏰ CHRISMAVERSE DAILY DARE REMINDER ⏰🎄',
-    `Room: "${roomName}" (${roomCode})`,
-    ''
-  ];
-
-  if (includeMa) {
-    lines.push("🎭 HAVEN'T GIVEN TODAY'S DARE YET (Chris Mas):");
-    if (maReminders.length === 0) {
-      lines.push("✅ Everyone has sent today's dare!");
-    } else {
-      for (const item of maReminders) {
-        lines.push(`• ${formatParticipantTag(item.ma)}`);
-      }
-    }
-    lines.push('');
-  }
-
-  if (includeChild) {
-    lines.push("⚡ HAVEN'T COMPLETED TODAY'S DARE YET (Chris Children):");
-    if (childReminders.length === 0) {
-      lines.push("✅ Everyone has completed today's dare!");
-    } else {
-      for (const item of childReminders) {
-        const dares = Array.isArray(item.pendingDares) ? item.pendingDares : [];
-        const dayHint =
-          dares.length > 1
-            ? `${dares.length} pending dares`
-            : dares[0]?.dayLabel
-              ? `${dares[0].dayLabel}`
-              : '1 pending dare';
-        lines.push(`• ${formatParticipantTag(item.child)} — ${dayHint}`);
-      }
-    }
-    lines.push('');
-  }
-
-  lines.push('👉 Open ChrisMaVerse to send/submit your dare, or reply "dare completed" to my DM! 🎁');
-  return lines.join('\n');
-}
-
 async function sendViaGraphApi(targetHandle, messageText) {
   const token = process.env.IG_GRAPH_ACCESS_TOKEN;
   const pageId = process.env.IG_GRAPH_PAGE_ID;
@@ -944,7 +870,7 @@ function parseJsonFromStdout(stdout, fallback) {
   }
 }
 
-async function sendBulkReminderDMs(rawTasks, { groupAnnouncements = [] } = {}) {
+async function sendBulkReminderDMs(rawTasks) {
   const tasks = [];
   const seen = new Set();
 
@@ -961,49 +887,28 @@ async function sendBulkReminderDMs(rawTasks, { groupAnnouncements = [] } = {}) {
     tasks.push({ username: cleanHandle, kind, message });
   }
 
-  const cleanGroups = [];
-  const seenGroups = new Set();
-  for (const g of groupAnnouncements || []) {
-    if (!g) continue;
-    const groupTitle = String(g.groupTitle || '').trim();
-    const threadId = String(g.threadId || '').trim();
-    const message = String(g.message || '').trim();
-    if ((!groupTitle && !threadId) || !message) continue;
-    const key = `${threadId || groupTitle.toLowerCase()}::${message}`;
-    if (seenGroups.has(key)) continue;
-    seenGroups.add(key);
-    cleanGroups.push({ groupTitle, threadId, message });
-  }
-
-  if (tasks.length === 0 && cleanGroups.length === 0) {
+  if (tasks.length === 0) {
     return {
       status: 'skipped',
-      detail: 'No live participant Instagram handles or groups to remind.',
+      detail: 'No live participant Instagram handles to remind.',
       summary: { total: 0, dmsSent: 0, dmsFailed: 0 },
-      results: [],
-      groupSummary: { total: 0, sent: 0, failed: 0 },
-      groupResults: []
+      results: []
     };
   }
 
   const { mode, configured, officialHandle } = getInstagramStatus();
 
   if (mode === 'dry_run' || !configured) {
-    const groupLabel = cleanGroups.map((g) => `"${g.groupTitle || g.threadId}"`).join(', ');
     console.log(
-      `[IG DRY-RUN] Would send ${tasks.length} dare reminder DM(s)${cleanGroups.length > 0 ? ` + ${cleanGroups.length} group announcement(s) to ${groupLabel}` : ''} from @${officialHandle}`
+      `[IG DRY-RUN] Would send ${tasks.length} dare reminder DM(s) from @${officialHandle}: ${tasks
+        .map((t) => `@${t.username} (${t.kind})`)
+        .join(', ')}`
     );
     return {
       status: 'dry_run',
-      detail: `Dry-Run: would send ${tasks.length} dare reminder DM(s)${cleanGroups.length > 0 ? ` and announce to ${groupLabel}` : ''} from @${officialHandle}.`,
+      detail: `Dry-Run: would send ${tasks.length} dare reminder DM(s) from @${officialHandle}.`,
       summary: { total: tasks.length, dmsSent: tasks.length, dmsFailed: 0 },
-      results: tasks.map((t) => ({ username: t.username, kind: t.kind, dmStatus: 'dry_run' })),
-      groupSummary: { total: cleanGroups.length, sent: cleanGroups.length, failed: 0 },
-      groupResults: cleanGroups.map((g) => ({
-        groupTitle: g.groupTitle,
-        threadId: g.threadId,
-        status: 'dry_run'
-      }))
+      results: tasks.map((t) => ({ username: t.username, kind: t.kind, dmStatus: 'dry_run' }))
     };
   }
 
@@ -1021,19 +926,11 @@ async function sendBulkReminderDMs(rawTasks, { groupAnnouncements = [] } = {}) {
         results.push({ username: task.username, kind: task.kind, dmStatus: 'failed', dmError: err.message });
       }
     }
-    const groupResults = cleanGroups.map((g) => ({
-      groupTitle: g.groupTitle,
-      threadId: g.threadId,
-      status: 'failed',
-      error: 'Instagram Graph API does not support sending to user-created group chats (use IG_MODE=instagrapi).'
-    }));
     return {
       status: 'done',
       detail: `Graph API reminders: ${dmsSent} sent, ${dmsFailed} failed.`,
       summary: { total: tasks.length, dmsSent, dmsFailed },
-      results,
-      groupSummary: { total: cleanGroups.length, sent: 0, failed: cleanGroups.length },
-      groupResults
+      results
     };
   }
 
@@ -1042,30 +939,17 @@ async function sendBulkReminderDMs(rawTasks, { groupAnnouncements = [] } = {}) {
       status: 'dry_run',
       detail: `Unknown IG_MODE "${mode}"`,
       summary: { total: 0, dmsSent: 0, dmsFailed: 0 },
-      results: [],
-      groupSummary: { total: 0, sent: 0, failed: 0 },
-      groupResults: []
+      results: []
     };
   }
 
   try {
-    const { stdout } = await runInstagrapiScript(
-      'send_ig_bulk_dms.py',
-      ['--tasks-stdin'],
-      JSON.stringify({ tasks, groupAnnouncements: cleanGroups })
-    );
+    const { stdout } = await runInstagrapiScript('send_ig_bulk_dms.py', ['--tasks-stdin'], JSON.stringify(tasks));
     const parsed = parseJsonFromStdout(stdout, {
       results: [],
-      summary: { total: tasks.length, dmsSent: 0, dmsFailed: 0 },
-      groupResults: [],
-      groupSummary: { total: cleanGroups.length, sent: 0, failed: 0 }
+      summary: { total: tasks.length, dmsSent: 0, dmsFailed: 0 }
     });
     const s = parsed.summary || {};
-    const gs = parsed.groupSummary || {};
-    const groupPart =
-      cleanGroups.length > 0
-        ? ` | Group: ${gs.sent || 0} sent, ${gs.failed || 0} failed`
-        : '';
     return {
       status: 'done',
       summary: {
@@ -1074,13 +958,7 @@ async function sendBulkReminderDMs(rawTasks, { groupAnnouncements = [] } = {}) {
         dmsFailed: s.dmsFailed || 0
       },
       results: parsed.results || [],
-      groupSummary: {
-        total: gs.total ?? cleanGroups.length,
-        sent: gs.sent || 0,
-        failed: gs.failed || 0
-      },
-      groupResults: parsed.groupResults || [],
-      detail: `@${officialHandle} reminder DMs: ${s.dmsSent || 0} sent, ${s.dmsFailed || 0} failed${groupPart}.`
+      detail: `@${officialHandle} reminder DMs: ${s.dmsSent || 0} sent, ${s.dmsFailed || 0} failed.`
     };
   } catch (err) {
     console.error('[IG REMINDER DM ERROR]:', err.message);
@@ -1088,14 +966,7 @@ async function sendBulkReminderDMs(rawTasks, { groupAnnouncements = [] } = {}) {
       status: 'failed',
       detail: err.message,
       summary: { total: tasks.length, dmsSent: 0, dmsFailed: tasks.length },
-      results: [],
-      groupSummary: { total: cleanGroups.length, sent: 0, failed: cleanGroups.length },
-      groupResults: cleanGroups.map((g) => ({
-        groupTitle: g.groupTitle,
-        threadId: g.threadId,
-        status: 'failed',
-        error: err.message
-      }))
+      results: []
     };
   }
 }
@@ -1225,8 +1096,6 @@ module.exports = {
   sendWelcomeAndRulesDM,
   formatMaDareReminderDM,
   formatChildDareReminderDM,
-  formatGroupDareReminderAnnouncement,
-  getReminderGroupConfig,
   formatDareCompletedDM,
   formatDareRedoDM,
   formatDareSubmittedAckDM,

@@ -1410,10 +1410,7 @@
         const autoInfo = rs.autoReminderEnabled
           ? `Auto-runs daily at ${rs.reminderTimeLabel}.`
           : 'Auto-reminders disabled.';
-        const groupInfo = rs.reminderGroupName
-          ? ` Also announces to "${rs.reminderGroupName}" IG group.`
-          : '';
-        reminderBtn.title = `Click to send immediately · ${maCount} Chris Ma(s) haven't sent today's dare · ${childCount} Chris Child(ren) haven't completed today's dare. ${autoInfo}${groupInfo}`;
+        reminderBtn.title = `Click to send immediately · ${maCount} Chris Ma(s) haven't sent today's dare · ${childCount} Chris Child(ren) haven't completed today's dare. ${autoInfo}`;
       }
     }
     document.getElementById('btn-trigger-reveal').classList.toggle('hidden', !(isHost && phase === 'playing'));

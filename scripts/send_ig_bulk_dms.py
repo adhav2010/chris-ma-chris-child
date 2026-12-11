@@ -38,102 +38,14 @@ def normalize_tasks(raw_tasks, self_username=""):
     return tasks
 
 
-def normalize_group_announcements(raw_announcements):
-    """Normalize group announcement tasks while preserving order."""
-    seen = set()
-    items = []
-    for item in raw_announcements or []:
-        if not isinstance(item, dict):
-            continue
-        group_title = str(item.get("groupTitle") or "").strip()
-        thread_id = str(item.get("threadId") or "").strip()
-        message = str(item.get("message") or "").strip()
-        if (not group_title and not thread_id) or not message:
-            continue
-        dedupe_key = (thread_id or group_title.lower(), message)
-        if dedupe_key in seen:
-            continue
-        seen.add(dedupe_key)
-        items.append(
-            {
-                "groupTitle": group_title,
-                "threadId": thread_id,
-                "message": message,
-            }
-        )
-    return items
-
-
-def _match_group_thread(threads, target_lower):
-    matches = []
-    seen_group_titles = []
-    for t in threads or []:
-        title = str(getattr(t, "thread_title", None) or "").strip()
-        is_group = bool(getattr(t, "is_group", False)) or len(getattr(t, "users", None) or []) > 1
-        if is_group and title:
-            seen_group_titles.append(title)
-        if is_group and title.lower() == target_lower:
-            matches.append(t)
-    if matches:
-        matches.sort(
-            key=lambda t: str(getattr(t, "last_activity_at", "") or ""),
-            reverse=True,
-        )
-        return matches[0], seen_group_titles
-    return None, seen_group_titles
-
-
-def resolve_group_thread_id(client, group_title, explicit_thread_id=""):
-    if explicit_thread_id:
-        return str(explicit_thread_id).strip()
-
-    target_lower = str(group_title or "").strip().lower()
-    if not target_lower:
-        raise ValueError("Group title is required when threadId is not provided.")
-
-    seen_titles = []
-
-    primary_threads = client.direct_threads(amount=50, thread_message_limit=1)
-    match, titles = _match_group_thread(primary_threads, target_lower)
-    seen_titles.extend(titles)
-    if match:
-        return str(match.id)
-
-    try:
-        general_threads = client.direct_threads(amount=50, box="general", thread_message_limit=1)
-        match, titles = _match_group_thread(general_threads, target_lower)
-        seen_titles.extend(titles)
-        if match:
-            return str(match.id)
-    except Exception:
-        pass
-
-    try:
-        pending_threads = client.direct_pending_inbox(amount=30)
-        match, titles = _match_group_thread(pending_threads, target_lower)
-        seen_titles.extend(titles)
-        if match:
-            try:
-                client.direct_pending_approve(match.id)
-            except Exception:
-                pass
-            return str(match.id)
-    except Exception:
-        pass
-
-    unique_titles = list(dict.fromkeys(seen_titles))
-    hint = f" Found groups: {', '.join(unique_titles[:10])}" if unique_titles else " No group threads found in inbox."
-    raise RuntimeError(f'Instagram group "{group_title}" not found.{hint}')
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Send batch ChrisMaVerse dare reminder DMs and group announcements via Instagram."
+        description="Send batch ChrisMaVerse dare reminder DMs via Instagram."
     )
     parser.add_argument(
         "--tasks-stdin",
         action="store_true",
-        help="Read JSON array of {username, kind, message} or {tasks, groupAnnouncements} from stdin",
+        help="Read JSON array of {username, kind, message} objects from stdin",
     )
     args = parser.parse_args()
 
@@ -143,24 +55,14 @@ def main() -> int:
 
     try:
         payload = json.load(sys.stdin)
-        if isinstance(payload, list):
-            raw_tasks = [t for t in payload if isinstance(t, dict)]
-            raw_groups = []
-        elif isinstance(payload, dict):
-            raw_tasks = [t for t in (payload.get("tasks") or []) if isinstance(t, dict)]
-            raw_groups = [g for g in (payload.get("groupAnnouncements") or []) if isinstance(g, dict)]
-        else:
-            raw_tasks = []
-            raw_groups = []
+        raw_tasks = [t for t in payload if isinstance(t, dict)] if isinstance(payload, list) else []
     except Exception as exc:
         print(f"Invalid JSON on stdin: {exc}", file=sys.stderr)
         return 6
 
     self_username = (os.getenv("IG_USERNAME") or "").lstrip("@").strip().lower()
     tasks = normalize_tasks(raw_tasks, self_username=self_username)
-    group_announcements = normalize_group_announcements(raw_groups)
-
-    if not tasks and not group_announcements:
+    if not tasks:
         print(
             json.dumps(
                 {
@@ -169,12 +71,6 @@ def main() -> int:
                         "total": 0,
                         "dmsSent": 0,
                         "dmsFailed": 0,
-                    },
-                    "groupResults": [],
-                    "groupSummary": {
-                        "total": 0,
-                        "sent": 0,
-                        "failed": 0,
                     },
                 }
             )
@@ -222,37 +118,6 @@ def main() -> int:
 
         results.append(entry)
 
-    group_results = []
-    groups_sent = 0
-    groups_failed = 0
-
-    for g_idx, g in enumerate(group_announcements):
-        if tasks or g_idx > 0:
-            time.sleep(random.uniform(1.5, 3.0))
-
-        group_title = g["groupTitle"]
-        explicit_tid = g["threadId"]
-        message = g["message"]
-        g_entry = {
-            "groupTitle": group_title,
-            "threadId": explicit_tid,
-            "status": "unknown",
-        }
-
-        try:
-            tid = resolve_group_thread_id(client, group_title, explicit_thread_id=explicit_tid)
-            g_entry["threadId"] = tid
-            client.direct_send(message, thread_ids=[int(tid)])
-            groups_sent += 1
-            g_entry["status"] = "sent"
-        except Exception as exc:
-            groups_failed += 1
-            g_entry["status"] = "failed"
-            g_entry["error"] = str(exc)
-            print(f'Failed to send group DM to "{group_title or explicit_tid}": {exc}', file=sys.stderr)
-
-        group_results.append(g_entry)
-
     print(
         json.dumps(
             {
@@ -261,12 +126,6 @@ def main() -> int:
                     "total": len(tasks),
                     "dmsSent": dms_sent,
                     "dmsFailed": dms_failed,
-                },
-                "groupResults": group_results,
-                "groupSummary": {
-                    "total": len(group_announcements),
-                    "sent": groups_sent,
-                    "failed": groups_failed,
                 },
             }
         )
