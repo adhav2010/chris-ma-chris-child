@@ -343,6 +343,174 @@ function findPlayer(room, playerId) {
   return room.players.find((p) => p.id === playerId) || null;
 }
 
+function getNameStartLetter(name) {
+  const trimmed = String(name || '').trim();
+  if (!trimmed) return '';
+  const match = trimmed.match(/\p{L}/u);
+  return (match ? match[0] : trimmed.charAt(0)).toLowerCase();
+}
+
+function shuffleArrayInPlace(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+/**
+ * Build a single Hamiltonian cycle of Chris Ma -> Chris Child assignments
+ * (no self-assignments, no 2-person mutual loops) while ensuring participants
+ * with the same starting letter in their name are not paired together whenever
+ * mathematically possible (each starting-letter group has size <= floor(n/2)).
+ */
+function buildShuffledAssignments(players) {
+  const n = players.length;
+  const letterById = new Map();
+  const baseCounts = new Map();
+
+  for (const p of players) {
+    const letter = getNameStartLetter(p.name);
+    letterById.set(p.id, letter);
+    baseCounts.set(letter, (baseCounts.get(letter) || 0) + 1);
+  }
+
+  let maxGroupSize = 0;
+  for (const count of baseCounts.values()) {
+    if (count > maxGroupSize) maxGroupSize = count;
+  }
+
+  const canAvoidAllCollisions = maxGroupSize <= Math.floor(n / 2);
+
+  if (canAvoidAllCollisions) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const pool = shuffleArrayInPlace([...players]);
+      const start = pool[0];
+      const startLetter = letterById.get(start.id);
+      const remaining = pool.slice(1);
+      const remCounts = new Map(baseCounts);
+      remCounts.set(startLetter, (remCounts.get(startLetter) || 1) - 1);
+
+      const used = new Set([start.id]);
+      const path = [start];
+      let steps = 0;
+      const MAX_STEPS = 25000;
+
+      const isStateFeasible = (currLetter, remTotal) => {
+        for (const [letter, cnt] of remCounts.entries()) {
+          if (cnt <= 0) continue;
+          const otherCount = remTotal - cnt;
+          const blockedEnds = (currLetter === letter ? 1 : 0) + (startLetter === letter ? 1 : 0);
+          if (cnt > otherCount + 1 - blockedEnds) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const backtrack = () => {
+        if (steps++ > MAX_STEPS) return false;
+        const curr = path[path.length - 1];
+        const currLetter = letterById.get(curr.id);
+        const remTotal = n - path.length;
+
+        if (remTotal === 0) {
+          return currLetter !== startLetter;
+        }
+
+        if (!isStateFeasible(currLetter, remTotal)) {
+          return false;
+        }
+
+        const candidates = [];
+        for (const p of remaining) {
+          if (used.has(p.id)) continue;
+          const l = letterById.get(p.id);
+          if (l === currLetter) continue;
+          candidates.push(p);
+        }
+
+        // Order by remaining frequency (highest first) with random tie-breaking
+        shuffleArrayInPlace(candidates);
+        candidates.sort((a, b) => {
+          const ca = remCounts.get(letterById.get(a.id)) || 0;
+          const cb = remCounts.get(letterById.get(b.id)) || 0;
+          return cb - ca;
+        });
+
+        for (const cand of candidates) {
+          const candLetter = letterById.get(cand.id);
+          used.add(cand.id);
+          remCounts.set(candLetter, (remCounts.get(candLetter) || 1) - 1);
+          path.push(cand);
+
+          if (backtrack()) return true;
+
+          path.pop();
+          remCounts.set(candLetter, (remCounts.get(candLetter) || 0) + 1);
+          used.delete(cand.id);
+        }
+        return false;
+      };
+
+      if (backtrack()) {
+        const assignments = {};
+        for (let i = 0; i < path.length; i++) {
+          assignments[path[i].id] = path[(i + 1) % path.length].id;
+        }
+        return { assignments, collisions: 0 };
+      }
+    }
+  }
+
+  // Fallback when one starting letter exceeds floor(n / 2): build a cycle minimizing same-letter pairs
+  const pool = shuffleArrayInPlace([...players]);
+  const remCounts = new Map(baseCounts);
+  // Start with the largest letter group so remaining non-majority letters can separate as many as possible
+  pool.sort((a, b) => (remCounts.get(letterById.get(b.id)) || 0) - (remCounts.get(letterById.get(a.id)) || 0));
+  const start = pool[0];
+  const startLetter = letterById.get(start.id);
+  const used = new Set([start.id]);
+  remCounts.set(startLetter, (remCounts.get(startLetter) || 1) - 1);
+  const path = [start];
+
+  while (path.length < n) {
+    const currLetter = letterById.get(path[path.length - 1].id);
+    const unused = shuffleArrayInPlace(pool.filter((p) => !used.has(p.id)));
+    const nonMatching = unused.filter((p) => letterById.get(p.id) !== currLetter);
+    const candidates = nonMatching.length > 0 ? nonMatching : unused;
+    candidates.sort((a, b) => {
+      const ca = remCounts.get(letterById.get(a.id)) || 0;
+      const cb = remCounts.get(letterById.get(b.id)) || 0;
+      if (cb !== ca) return cb - ca;
+      // Prefer keeping a non-startLetter player for the final link if tied
+      if (path.length === n - 1) {
+        const aOk = letterById.get(a.id) !== startLetter ? 1 : 0;
+        const bOk = letterById.get(b.id) !== startLetter ? 1 : 0;
+        return bOk - aOk;
+      }
+      return 0;
+    });
+    const pick = candidates[0];
+    const pickLetter = letterById.get(pick.id);
+    used.add(pick.id);
+    remCounts.set(pickLetter, (remCounts.get(pickLetter) || 1) - 1);
+    path.push(pick);
+  }
+
+  const assignments = {};
+  let collisions = 0;
+  for (let i = 0; i < path.length; i++) {
+    const ma = path[i];
+    const child = path[(i + 1) % path.length];
+    assignments[ma.id] = child.id;
+    if (letterById.get(ma.id) === letterById.get(child.id)) {
+      collisions += 1;
+    }
+  }
+  return { assignments, collisions };
+}
+
 function getValidManualTargets(room, pickerId) {
   const assignments = room.assignments || {};
   const claimedIds = new Set(Object.values(assignments));
@@ -2314,20 +2482,9 @@ io.on('connection', (socket) => {
       return socket.emit('toast', { type: 'error', message: 'Need at least 3 players to draw chits! Invite friends or add AI players.' });
     }
 
-    // Fisher-Yates shuffle -> Single Hamiltonian Cycle derangement
-    // Ensures NO ONE gets themselves and NO 2-person mutual loops!
-    const shuffled = [...r.players];
-    for (let i = shuffled.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-    }
-
-    const assignments = {};
-    for (let i = 0; i < shuffled.length; i++) {
-      const ma = shuffled[i];
-      const child = shuffled[(i + 1) % shuffled.length];
-      assignments[ma.id] = child.id;
-    }
+    // Single Hamiltonian Cycle derangement:
+    // Ensures NO ONE gets themselves, NO 2-person mutual loops, and same-starting-letter names aren't paired!
+    const { assignments, collisions } = buildShuffledAssignments(r.players);
 
     r.assignments = assignments;
     r.pickMode = 'random';
@@ -2357,6 +2514,12 @@ io.on('connection', (socket) => {
     saveRooms(true, r.code);
     broadcastRoomState(r);
     io.to(r.code).emit('chits_drawn_event', { roundNumber: r.roundNumber });
+    if (collisions > 0) {
+      socket.emit('toast', {
+        type: 'info',
+        message: `Too many participants share the same starting letter to avoid every match — minimized to ${collisions} same-letter pair(s).`
+      });
+    }
     notifyChrisMasInApp(r);
     triggerBotStartupActions(r);
     onboardRoomParticipantsOnDraw(r, r.hostId, { sendWelcomeDMs: true });
