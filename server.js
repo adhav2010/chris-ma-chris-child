@@ -1860,7 +1860,7 @@ app.post('/api/rooms/join', async (req, res) => {
     instagramHandle: cleanIg,
     pinHash: bcrypt.hashSync(String(pin).trim(), 8),
     isBot: false,
-    xp: 50,
+    xp: typeof room.defaultStartingXp === 'number' ? room.defaultStartingXp : 50,
     daresCompleted: 0,
     daresAssigned: 0,
     alternateDaresUsed: 0,
@@ -2180,10 +2180,7 @@ io.on('connection', (socket) => {
       instagramHandle: pick.ig,
       pinHash: '',
       isBot: true,
-      xp: 50,
-      daresCompleted: 0,
-      daresAssigned: 0,
-      hasPeeked: false,
+      xp: typeof r.defaultStartingXp === 'number' ? r.defaultStartingXp : 50,
       wishlist: {
         favoriteColor: pick.color,
         favoriteSnack: pick.snack,
@@ -2203,15 +2200,106 @@ io.on('connection', (socket) => {
     broadcastRoomState(r);
   });
 
+  // Add a real participant directly from Lobby (Host only)
+  socket.on('add_participant', async ({ name, instagramHandle, pin, avatar } = {}) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r) return;
+    if (r.hostId !== socket.playerId) {
+      return socket.emit('toast', { type: 'error', message: 'Only the room host can add participants!' });
+    }
+    if (r.phase !== 'lobby') {
+      return socket.emit('toast', { type: 'error', message: 'Stop the game first to add participants in the Lobby.' });
+    }
+    if (r.players.length >= 40) {
+      return socket.emit('toast', { type: 'error', message: 'Room is full (max 40 players).' });
+    }
+
+    const cleanName = String(name || '').trim().slice(0, 24);
+    if (!cleanName) {
+      return socket.emit('toast', { type: 'error', message: 'Participant display name is required.' });
+    }
+    const duplicate = r.players.some((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+    if (duplicate) {
+      return socket.emit('toast', { type: 'error', message: `A participant named "${cleanName}" is already in this room.` });
+    }
+
+    const cleanIg = normalizeInstagramHandle(instagramHandle);
+    if (!isValidInstagramHandle(cleanIg)) {
+      return socket.emit('toast', { type: 'error', message: 'Please enter a valid Instagram username for the participant.' });
+    }
+
+    const cleanPin = String(pin || '').trim();
+    if (cleanPin.length < 4) {
+      return socket.emit('toast', { type: 'error', message: 'Secret PIN must be at least 4 characters.' });
+    }
+
+    const safeAvatar = String(avatar || '🧝').trim().slice(0, 8) || '🧝';
+    const newPlayer = {
+      id: 'plr_' + uuidv4().slice(0, 8),
+      name: cleanName,
+      avatar: safeAvatar,
+      instagramHandle: cleanIg,
+      pinHash: bcrypt.hashSync(cleanPin, 8),
+      isBot: false,
+      xp: typeof r.defaultStartingXp === 'number' ? r.defaultStartingXp : 50,
+      daresCompleted: 0,
+      daresAssigned: 0,
+      alternateDaresUsed: 0,
+      hasPeeked: false,
+      wishlist: {
+        favoriteColor: '',
+        favoriteSnack: '',
+        hobbies: '',
+        avoid: ''
+      },
+      joinedAt: new Date().toISOString()
+    };
+
+    r.players.push(newPlayer);
+    pushFeedItem(r, {
+      type: 'join',
+      icon: '✨',
+      text: `${newPlayer.avatar} ${newPlayer.name} (@${newPlayer.instagramHandle}) was added to the lobby by the host!`
+    });
+
+    await saveRooms(true, r.code);
+    broadcastRoomState(r);
+    socket.emit('participant_added', { id: newPlayer.id, name: newPlayer.name });
+    socket.emit('toast', { type: 'success', message: `Added ${newPlayer.name} to the lobby!` });
+  });
+
   // Remove player from lobby (Host only)
   socket.on('remove_player', ({ targetId }) => {
     const r = rooms.get(socket.roomCode);
     if (!r || r.hostId !== socket.playerId || r.phase !== 'lobby') return;
     if (targetId === r.hostId) return;
 
+    const target = findPlayer(r, targetId);
+    if (!target) return;
+
     r.players = r.players.filter((p) => p.id !== targetId);
-    saveRooms(false, r.code);
+    getOnlinePlayerSet(r.code).delete(targetId);
+
+    for (const [sockId, session] of socketSessions.entries()) {
+      if (session.roomCode === r.code && session.playerId === targetId) {
+        const targetSock = io.sockets.sockets.get(sockId);
+        if (targetSock) {
+          targetSock.emit('removed_from_room', { roomCode: r.code });
+          targetSock.disconnect(true);
+        }
+        socketSessions.delete(sockId);
+      }
+    }
+
+    pushFeedItem(r, {
+      type: 'system',
+      icon: '👋',
+      text: `${target.avatar} ${target.name} was removed from the lobby by the host.`
+    });
+
+    saveRooms(true, r.code);
     broadcastRoomState(r);
+    socket.emit('toast', { type: 'info', message: `Removed ${target.name} from the lobby.` });
   });
 
   // Draw Chits & Start Game (Host only)
@@ -2256,6 +2344,8 @@ io.on('connection', (socket) => {
     r.players.forEach((p) => {
       p.hasPeeked = false;
       p.alternateDaresUsed = 0;
+      p.daresCompleted = 0;
+      p.daresAssigned = 0;
     });
 
     pushFeedItem(r, {
@@ -2299,6 +2389,8 @@ io.on('connection', (socket) => {
     r.players.forEach((p) => {
       p.hasPeeked = false;
       p.alternateDaresUsed = 0;
+      p.daresCompleted = 0;
+      p.daresAssigned = 0;
     });
 
     pushFeedItem(r, {
@@ -3070,7 +3162,7 @@ io.on('connection', (socket) => {
       if (child.isBot) {
         setTimeout(() => {
           const cur = rooms.get(r.code);
-          if (!cur) return;
+          if (!cur || cur.phase === 'lobby' || !cur.secretThreads || !cur.secretThreads[childId]) return;
           cur.secretThreads[childId].push({
             id: 'smsg_' + uuidv4().slice(0, 8),
             fromRole: 'child',
@@ -3104,7 +3196,7 @@ io.on('connection', (socket) => {
       if (ma.isBot) {
         setTimeout(() => {
           const cur = rooms.get(r.code);
-          if (!cur) return;
+          if (!cur || cur.phase === 'lobby' || !cur.secretThreads || !cur.secretThreads[socket.playerId]) return;
           cur.secretThreads[socket.playerId].push({
             id: 'smsg_' + uuidv4().slice(0, 8),
             fromRole: 'ma',
@@ -3255,6 +3347,85 @@ io.on('connection', (socket) => {
     saveRooms(true, r.code);
     broadcastRoomState(r);
     io.to(r.code).emit('grand_reveal_event', { roundNumber: r.roundNumber });
+  });
+
+  // Host stops a running/revealed game and returns everyone to the Lobby
+  socket.on('stop_game', ({ resetXp = false } = {}) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r) return;
+    if (r.hostId !== socket.playerId) {
+      return socket.emit('toast', { type: 'error', message: 'Only the host can stop the game!' });
+    }
+    if (r.phase === 'lobby') return;
+
+    const shouldResetXp = Boolean(resetXp);
+    r.phase = 'lobby';
+    r.pickMode = 'random';
+    r.seasonStartedAt = null;
+    r.revealedAt = null;
+    r.assignments = {};
+    r.tasks = [];
+    r.secretThreads = {};
+    r.guesses = {};
+    r.awards = [];
+    r.lastAutoReminderSlot = null;
+    r.lastAutoReminderDate = null;
+    r.lastReminderRunAt = null;
+    r.lastReminderSummary = null;
+    if (shouldResetXp) {
+      r.defaultStartingXp = 0;
+    }
+
+    r.players.forEach((p) => {
+      p.hasPeeked = false;
+      p.alternateDaresUsed = 0;
+      p.daresCompleted = 0;
+      p.daresAssigned = 0;
+      if (shouldResetXp) {
+        p.xp = 0;
+      }
+    });
+
+    pushFeedItem(r, {
+      type: 'system',
+      icon: '🛑',
+      text: shouldResetXp
+        ? "Host stopped the game, set everyone's XP to 0, and returned to the Lobby."
+        : 'Host stopped the game and returned everyone to the Lobby.'
+    });
+
+    saveRooms(true, r.code);
+    broadcastRoomState(r);
+    io.to(r.code).emit('game_stopped_event', { resetXp: shouldResetXp });
+  });
+
+  // Host resets every participant's XP to 0 in the Lobby
+  socket.on('reset_all_xp', () => {
+    const r = rooms.get(socket.roomCode);
+    if (!r) return;
+    if (r.hostId !== socket.playerId) {
+      return socket.emit('toast', { type: 'error', message: "Only the host can reset everyone's XP!" });
+    }
+    if (r.phase !== 'lobby') {
+      return socket.emit('toast', { type: 'error', message: 'Stop the game first before resetting XP in the Lobby.' });
+    }
+
+    r.defaultStartingXp = 0;
+    r.players.forEach((p) => {
+      p.xp = 0;
+      p.daresCompleted = 0;
+      p.daresAssigned = 0;
+    });
+
+    pushFeedItem(r, {
+      type: 'system',
+      icon: '💯',
+      text: "Host set everyone's XP to 0 for a fresh start!"
+    });
+
+    saveRooms(true, r.code);
+    broadcastRoomState(r);
+    io.to(r.code).emit('toast', { type: 'info', message: "Everyone's XP has been set to 0!" });
   });
 
   // Host starts next round keeping same room & XP

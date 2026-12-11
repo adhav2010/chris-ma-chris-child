@@ -521,12 +521,67 @@
     socket = io({ auth: { token: authToken } });
 
     socket.on('room_state', (state) => {
+      if (!state || !state.me) {
+        return;
+      }
       const prevPhase = roomState ? roomState.phase : null;
       roomState = state;
-      if (prevPhase === 'lobby' && state.phase === 'playing') {
-        chitFlipped = false;
+      if (prevPhase !== state.phase) {
+        if (state.phase === 'playing' || state.phase === 'lobby') {
+          chitFlipped = false;
+        }
+        if (state.phase === 'lobby') {
+          secretBlurred = false;
+          editingVerifyTaskId = null;
+          editingVerifyNotes = {};
+          const content = document.getElementById('chit-secret-content');
+          const blurBtn = document.getElementById('btn-privacy-blur');
+          if (content) content.classList.remove('secret-blurred');
+          if (blurBtn) {
+            blurBtn.innerHTML = '<i class="fa-solid fa-eye-slash"></i><span>Hide / Blur</span>';
+          }
+        }
+      }
+      if (state.phase !== 'lobby' || !state.me.isHost) {
+        closeAddParticipantModal();
       }
       renderAll();
+    });
+
+    socket.on('game_stopped_event', ({ resetXp } = {}) => {
+      chitFlipped = false;
+      secretBlurred = false;
+      editingVerifyTaskId = null;
+      editingVerifyNotes = {};
+      switchTab('chit');
+      playSound('click');
+      showToast(
+        resetXp
+          ? "Game stopped and everyone's XP was reset to 0. Edit participants in the Lobby and start from the beginning!"
+          : 'Game stopped! Add or remove participants, reset XP to 0 if needed, and start from the beginning.',
+        'info',
+        'Returned to Lobby 🛑'
+      );
+    });
+
+    socket.on('participant_added', () => {
+      closeAddParticipantModal();
+      const form = document.getElementById('add-participant-form');
+      if (form) form.reset();
+      const pinInput = document.getElementById('add-player-pin');
+      if (pinInput) pinInput.value = '1234';
+    });
+
+    socket.on('removed_from_room', () => {
+      localStorage.removeItem(TOKEN_KEY);
+      authToken = null;
+      roomState = null;
+      if (socket) {
+        socket.disconnect();
+        socket = null;
+      }
+      showAuthScreen();
+      showToast('You were removed from the lobby by the room host.', 'error', 'Removed from Room');
     });
 
     socket.on('chits_drawn_event', (payload) => {
@@ -697,16 +752,71 @@
     playSound('click');
   };
 
+  window.openAddParticipantModal = function () {
+    if (!roomState || !roomState.me?.isHost || roomState.phase !== 'lobby') return;
+    const modal = document.getElementById('add-participant-modal');
+    const errBox = document.getElementById('add-player-error');
+    if (errBox) errBox.classList.add('hidden');
+    if (modal) {
+      modal.classList.remove('hidden');
+      const nameInput = document.getElementById('add-player-name');
+      if (nameInput) nameInput.focus();
+    }
+    playSound('click');
+  };
+
+  window.closeAddParticipantModal = function () {
+    const modal = document.getElementById('add-participant-modal');
+    if (modal) modal.classList.add('hidden');
+  };
+
+  window.selectAddPlayerAvatar = function (emoji, btn) {
+    const input = document.getElementById('add-player-avatar');
+    if (input) input.value = emoji;
+    document.querySelectorAll('.add-avatar-btn').forEach((b) => {
+      b.className = 'add-avatar-btn h-8 rounded-xl text-base flex items-center justify-center hover:bg-slate-800 border border-transparent transition';
+    });
+    if (btn) {
+      btn.className = 'add-avatar-btn h-8 rounded-xl text-base flex items-center justify-center bg-emerald-600/40 border border-emerald-400 transition';
+    }
+    playSound('click');
+  };
+
   window.addBotPlayer = function () {
     if (!socket) return;
     socket.emit('add_bot');
     playSound('click');
   };
 
-  window.removePlayer = function (targetId) {
+  window.removePlayer = function (targetId, targetName = 'this participant') {
     if (!socket) return;
+    if (!confirm(`Remove ${targetName} from the lobby?`)) return;
     socket.emit('remove_player', { targetId });
     playSound('click');
+  };
+
+  window.confirmStopGame = function () {
+    if (!socket || !roomState || !roomState.me?.isHost || roomState.phase === 'lobby') return;
+    if (
+      confirm(
+        'Stop the current game and return everyone to the Lobby?\n\nCurrent chits, dares, and secret chats will be cleared so you can add/remove participants, reset everyone\'s XP to 0, and start from the beginning.'
+      )
+    ) {
+      socket.emit('stop_game', { resetXp: false });
+      playSound('click');
+    }
+  };
+
+  window.resetAllXp = function () {
+    if (!socket || !roomState || !roomState.me?.isHost) return;
+    if (roomState.phase !== 'lobby') {
+      showToast('Stop the game first to reset XP in the Lobby.', 'error');
+      return;
+    }
+    if (confirm("Set everyone's XP (and dare counts) to 0 for a fresh start?")) {
+      socket.emit('reset_all_xp');
+      playSound('click');
+    }
   };
 
   window.drawChits = function () {
@@ -990,6 +1100,9 @@
     const isRevealed = roomState.phase === 'revealed';
     if (revealDesktop) revealDesktop.classList.toggle('hidden', !isRevealed);
     if (revealMobile) revealMobile.classList.toggle('hidden', !isRevealed);
+    if (!isRevealed && currentTab === 'reveal') {
+      switchTab('chit');
+    }
   }
 
   function updateTabBadges() {
@@ -1261,9 +1374,21 @@
         ? 'Your room auto-saves to Cloud DB. Optional manual JSON export.'
         : 'Download room backup JSON';
     }
+    const addParticipantBtn = document.getElementById('btn-add-participant');
+    if (addParticipantBtn) {
+      addParticipantBtn.classList.toggle('hidden', !(isHost && phase === 'lobby'));
+    }
     document.getElementById('btn-add-bot').classList.toggle('hidden', !(isHost && phase === 'lobby'));
+    const resetXpBtn = document.getElementById('btn-reset-xp');
+    if (resetXpBtn) {
+      resetXpBtn.classList.toggle('hidden', !(isHost && phase === 'lobby'));
+    }
     document.getElementById('btn-manual-pick').classList.toggle('hidden', !(isHost && phase === 'lobby'));
     document.getElementById('btn-draw-chits').classList.toggle('hidden', !(isHost && phase === 'lobby'));
+    const stopGameBtn = document.getElementById('btn-stop-game');
+    if (stopGameBtn) {
+      stopGameBtn.classList.toggle('hidden', !(isHost && phase !== 'lobby'));
+    }
     const resendAllBtn = document.getElementById('btn-resend-all-welcome');
     if (resendAllBtn) {
       resendAllBtn.classList.toggle('hidden', !(isHost && phase === 'playing'));
@@ -1397,7 +1522,7 @@
           </div>
         </div>
         ${isHost && phase === 'lobby' && !isMe
-          ? `<button onclick="removePlayer('${p.id}')" class="w-8 h-8 rounded-xl bg-slate-900/80 hover:bg-rose-950/70 text-slate-400 hover:text-rose-400 border border-slate-800 flex items-center justify-center transition shrink-0" title="Remove player"><i class="fa-solid fa-xmark text-xs"></i></button>`
+          ? `<button onclick="removePlayer('${p.id}', '${escapeHtml(p.name).replace(/'/g, "\\'")}')" class="w-8 h-8 rounded-xl bg-slate-900/80 hover:bg-rose-950/70 text-slate-400 hover:text-rose-400 border border-slate-800 flex items-center justify-center transition shrink-0" title="Remove participant"><i class="fa-solid fa-xmark text-xs"></i></button>`
           : ''}
       `;
       grid.appendChild(card);
@@ -1798,6 +1923,8 @@
     const { chain, awards } = roomState.revealData;
 
     document.getElementById('btn-next-round').classList.toggle('hidden', !roomState.me.isHost);
+    const stopRevealBtn = document.getElementById('btn-stop-game-reveal');
+    if (stopRevealBtn) stopRevealBtn.classList.toggle('hidden', !roomState.me.isHost);
 
     const awardsGrid = document.getElementById('reveal-awards-grid');
     awardsGrid.innerHTML = (awards || []).map((a) => `
@@ -1900,6 +2027,32 @@
         errBox.classList.remove('hidden');
       }
     });
+
+    const addParticipantForm = document.getElementById('add-participant-form');
+    if (addParticipantForm) {
+      addParticipantForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (!socket) return;
+        const errBox = document.getElementById('add-player-error');
+        if (errBox) errBox.classList.add('hidden');
+
+        const name = document.getElementById('add-player-name').value.trim();
+        const pin = document.getElementById('add-player-pin').value.trim();
+        const instagramHandle = document.getElementById('add-player-instagram').value.trim();
+        const avatar = document.getElementById('add-player-avatar').value || '🧝';
+
+        if (!name || !instagramHandle || pin.length < 4) {
+          if (errBox) {
+            errBox.textContent = 'Enter a name, valid Instagram handle, and a 4+ char PIN.';
+            errBox.classList.remove('hidden');
+          }
+          return;
+        }
+
+        socket.emit('add_participant', { name, instagramHandle, pin, avatar });
+        playSound('click');
+      });
+    }
 
     document.getElementById('wishlist-form').addEventListener('submit', (e) => {
       e.preventDefault();

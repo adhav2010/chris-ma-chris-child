@@ -399,9 +399,17 @@
               <i class="fa-solid fa-download"></i>
               <span>Save Room Backup</span>
             </button>
+            <button id="btn-add-participant" onclick="openAddParticipantModal()" class="hidden px-4 py-2.5 rounded-xl bg-emerald-600/85 hover:bg-emerald-500 border border-emerald-400/50 text-white text-xs font-bold transition flex items-center gap-2 shadow-md">
+              <i class="fa-solid fa-user-plus"></i>
+              <span>+ Add Participant</span>
+            </button>
             <button id="btn-add-bot" onclick="addBotPlayer()" class="hidden px-4 py-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-amber-500/40 text-amber-300 text-xs font-bold transition flex items-center gap-2">
               <i class="fa-solid fa-robot"></i>
               <span>+ AI Player</span>
+            </button>
+            <button id="btn-reset-xp" onclick="resetAllXp()" class="hidden px-4 py-2.5 rounded-xl bg-slate-800/90 hover:bg-rose-950/70 border border-rose-500/40 text-rose-300 text-xs font-bold transition flex items-center gap-2" title="Set every participant's XP and dare counts to 0">
+              <i class="fa-solid fa-0"></i>
+              <span>Set All XP to 0</span>
             </button>
             <button id="btn-manual-pick" onclick="startManualPick()" class="hidden px-4 py-2.5 rounded-xl bg-indigo-600/80 hover:bg-indigo-500 border border-indigo-400/50 text-white text-xs font-bold transition flex items-center gap-2 shadow-md">
               <i class="fa-solid fa-hand-pointer"></i>
@@ -419,6 +427,10 @@
               <i class="fa-solid fa-bell"></i>
               <span>Send Reminder DMs Now</span>
               <span id="reminder-pending-badge" class="hidden px-1.5 py-0.5 rounded-full bg-slate-950/60 text-[10px] font-mono">0</span>
+            </button>
+            <button id="btn-stop-game" onclick="confirmStopGame()" class="hidden px-4 py-2.5 rounded-xl bg-rose-600/85 hover:bg-rose-500 border border-rose-400/50 text-white text-xs font-bold transition flex items-center gap-2 shadow-md" title="Stop current game and return to Lobby to add/remove players or reset XP">
+              <i class="fa-solid fa-stop"></i>
+              <span>Stop Game & Edit Lobby</span>
             </button>
             <button id="btn-trigger-reveal" onclick="confirmGrandReveal()" class="hidden px-5 py-2.5 rounded-xl btn-glow-primary text-white text-xs font-black transition flex items-center gap-2 shadow-lg">
               <i class="fa-solid fa-champagne-glasses"></i>
@@ -949,10 +961,16 @@
           <div class="text-5xl mb-3">🎉🎄🎁</div>
           <h2 class="text-3xl sm:text-4xl font-black shimmer-text font-heading">THE GRAND REVEAL!</h2>
           <p class="text-sm text-slate-300 mt-1.5">Every Secret Chris Ma & Chris Child pairing is now unmasked!</p>
-          <button id="btn-next-round" onclick="startNextRound()" class="hidden mt-5 px-6 py-3 rounded-2xl btn-glow-festive text-white text-xs font-black shadow-lg inline-flex items-center gap-2">
-            <i class="fa-solid fa-rotate-right"></i>
-            <span>Start New Christmas Season (Keep XP & Players)</span>
-          </button>
+          <div class="mt-5 flex flex-wrap items-center justify-center gap-3">
+            <button id="btn-next-round" onclick="startNextRound()" class="hidden px-6 py-3 rounded-2xl btn-glow-festive text-white text-xs font-black shadow-lg inline-flex items-center gap-2">
+              <i class="fa-solid fa-rotate-right"></i>
+              <span>Start New Christmas Season (Keep XP & Players)</span>
+            </button>
+            <button id="btn-stop-game-reveal" onclick="confirmStopGame()" class="hidden px-5 py-3 rounded-2xl bg-rose-600/85 hover:bg-rose-500 border border-rose-400/50 text-white text-xs font-black shadow-lg inline-flex items-center gap-2">
+              <i class="fa-solid fa-stop"></i>
+              <span>Return to Lobby (Edit Players / Reset XP)</span>
+            </button>
+          </div>
         </div>
 
         <!-- Awards Row -->
@@ -971,6 +989,76 @@
     </main>
   </div>
 
+  <!-- Add Participant Modal (Host only in Lobby) -->
+  <div id="add-participant-modal" class="hidden fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
+    <div class="glass-panel w-full max-w-md rounded-3xl p-6 border border-emerald-500/40 shadow-2xl space-y-4">
+      <div class="flex items-center justify-between">
+        <div>
+          <h3 class="text-lg font-black text-white font-heading flex items-center gap-2">
+            <i class="fa-solid fa-user-plus text-emerald-400"></i>
+            <span>Add Participant to Lobby</span>
+          </h3>
+          <p class="text-[11px] text-slate-400 mt-0.5">They can also sign in later using the Room Code, their Name, and this PIN.</p>
+        </div>
+        <button type="button" onclick="closeAddParticipantModal()" class="w-8 h-8 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition">
+          <i class="fa-solid fa-xmark text-xs"></i>
+        </button>
+      </div>
+
+      <form id="add-participant-form" class="space-y-3">
+        <div>
+          <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Avatar</label>
+          <input type="hidden" id="add-player-avatar" value="🧝">
+          <div class="grid grid-cols-5 gap-1.5 p-2 rounded-2xl bg-slate-900/90 border border-slate-800">
+            <button type="button" onclick="selectAddPlayerAvatar('🧝', this)" class="add-avatar-btn h-8 rounded-xl text-base flex items-center justify-center bg-emerald-600/40 border border-emerald-400 transition">🧝</button>
+            <button type="button" onclick="selectAddPlayerAvatar('🎅', this)" class="add-avatar-btn h-8 rounded-xl text-base flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🎅</button>
+            <button type="button" onclick="selectAddPlayerAvatar('🤶', this)" class="add-avatar-btn h-8 rounded-xl text-base flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🤶</button>
+            <button type="button" onclick="selectAddPlayerAvatar('🦌', this)" class="add-avatar-btn h-8 rounded-xl text-base flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🦌</button>
+            <button type="button" onclick="selectAddPlayerAvatar('⛄', this)" class="add-avatar-btn h-8 rounded-xl text-base flex items-center justify-center hover:bg-slate-800 border border-transparent transition">⛄</button>
+            <button type="button" onclick="selectAddPlayerAvatar('🦊', this)" class="add-avatar-btn h-8 rounded-xl text-base flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🦊</button>
+            <button type="button" onclick="selectAddPlayerAvatar('🐼', this)" class="add-avatar-btn h-8 rounded-xl text-base flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🐼</button>
+            <button type="button" onclick="selectAddPlayerAvatar('🚀', this)" class="add-avatar-btn h-8 rounded-xl text-base flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🚀</button>
+            <button type="button" onclick="selectAddPlayerAvatar('🦄', this)" class="add-avatar-btn h-8 rounded-xl text-base flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🦄</button>
+            <button type="button" onclick="selectAddPlayerAvatar('🎁', this)" class="add-avatar-btn h-8 rounded-xl text-base flex items-center justify-center hover:bg-slate-800 border border-transparent transition">🎁</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Display Name</label>
+            <input type="text" id="add-player-name" required maxlength="24" placeholder="e.g. Rohan"
+              class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500">
+          </div>
+          <div>
+            <label class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Secret PIN (4+ chars)</label>
+            <input type="text" id="add-player-pin" required minlength="4" value="1234" placeholder="e.g. 1234"
+              class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono">
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-[10px] font-bold uppercase tracking-wider text-pink-300 mb-1">Instagram Username</label>
+          <div class="relative">
+            <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-pink-400 text-xs"><i class="fa-brands fa-instagram"></i></span>
+            <input type="text" id="add-player-instagram" required maxlength="60" placeholder="@instagram_handle"
+              class="w-full pl-8 pr-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500 font-mono">
+          </div>
+        </div>
+
+        <div id="add-player-error" class="hidden text-xs text-rose-300 bg-rose-950/60 border border-rose-800/80 p-2.5 rounded-xl"></div>
+
+        <div class="flex items-center justify-end gap-2 pt-2">
+          <button type="button" onclick="closeAddParticipantModal()" class="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition">
+            Cancel
+          </button>
+          <button type="submit" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black transition shadow-lg">
+            Add Participant ✨
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Dramatic Countdown Modal for Grand Reveal -->
   <div id="reveal-countdown-modal" class="hidden fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-xl flex items-center justify-center p-4">
     <div class="text-center">
@@ -979,6 +1067,6 @@
     </div>
   </div>
 
-  <script src="/js/app.js?v=20261208d"></script>
+  <script src="/js/app.js?v=20261211"></script>
 </body>
 </html>
