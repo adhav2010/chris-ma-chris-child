@@ -24,6 +24,8 @@ const {
   sendWelcomeAndRulesDM,
   formatMaDareReminderDM,
   formatChildDareReminderDM,
+  formatGroupDareReminderAnnouncement,
+  getReminderGroupConfig,
   isAlternateDareRequestDMText,
   isDareCompletedDMText,
   fetchIncomingInstagramDMs,
@@ -681,11 +683,13 @@ function buildClientState(room, viewerId) {
       room.phase === 'playing'
         ? (() => {
             const { maReminders, childReminders } = getPendingDareReminders(room);
+            const groupConfig = getReminderGroupConfig();
             return {
               pendingMaCount: maReminders.length,
               pendingChildCount: childReminders.length,
               autoReminderEnabled: AUTO_DARE_REMINDERS_ENABLED,
               reminderTimeLabel: formatReminderTimeLabel(),
+              reminderGroupName: groupConfig.enabled ? groupConfig.groupName : '',
               lastReminderRunAt: room.lastReminderRunAt || null,
               lastReminderSummary: room.lastReminderSummary || null
             };
@@ -1013,13 +1017,37 @@ async function dispatchRoomDareReminders(roomObj, { target = 'both', source = 'm
       });
     }
 
-    const dmResult = await sendBulkReminderDMs(dmTasks);
+    const groupAnnouncements = [];
+    const groupConfig = getReminderGroupConfig();
+    if (!roomObj.isDemoRoom && groupConfig.enabled) {
+      groupAnnouncements.push({
+        groupTitle: groupConfig.groupName,
+        threadId: groupConfig.threadId || '',
+        message: formatGroupDareReminderAnnouncement({
+          roomName: roomObj.name,
+          roomCode: roomObj.code,
+          maReminders: selectedMa,
+          childReminders: selectedChild,
+          target
+        })
+      });
+    }
+
+    const dmResult = await sendBulkReminderDMs(dmTasks, { groupAnnouncements });
     const latestRoom = rooms.get(roomObj.code);
     if (!latestRoom) return dmResult;
 
     const dmsSent = dmResult.summary?.dmsSent || 0;
     const dmsFailed = dmResult.summary?.dmsFailed || 0;
-    const summaryText = `${source === 'auto' ? 'Auto' : 'Manual'} reminders: ${selectedMa.length} Chris Ma(s), ${selectedChild.length} Chris Child(ren) (${dmsSent} IG DM${dmsSent === 1 ? '' : 's'} ${dmResult.status === 'dry_run' ? 'previewed' : 'sent'}${dmsFailed > 0 ? `, ${dmsFailed} failed` : ''}).`;
+    const groupEntry = (dmResult.groupResults || [])[0] || null;
+    const groupSuffix = groupEntry
+      ? groupEntry.status === 'sent'
+        ? `; IG group "${groupEntry.groupTitle}" announced`
+        : groupEntry.status === 'dry_run'
+          ? `; IG group "${groupEntry.groupTitle}" previewed`
+          : `; IG group "${groupEntry.groupTitle}" failed (${groupEntry.error || 'error'})`
+      : '';
+    const summaryText = `${source === 'auto' ? 'Auto' : 'Manual'} reminders: ${selectedMa.length} Chris Ma(s), ${selectedChild.length} Chris Child(ren) (${dmsSent} IG DM${dmsSent === 1 ? '' : 's'} ${dmResult.status === 'dry_run' ? 'previewed' : 'sent'}${dmsFailed > 0 ? `, ${dmsFailed} failed` : ''}${groupSuffix}).`;
 
     latestRoom.lastReminderRunAt = new Date().toISOString();
     latestRoom.lastReminderSummary = summaryText;
@@ -1028,17 +1056,22 @@ async function dispatchRoomDareReminders(roomObj, { target = 'both', source = 'm
     const parts = [];
     if (selectedMa.length > 0) parts.push(`${selectedMa.length} Chris Ma${selectedMa.length === 1 ? '' : 's'} to send a dare`);
     if (selectedChild.length > 0) parts.push(`${selectedChild.length} Chris Child${selectedChild.length === 1 ? '' : 'ren'} to finish today's dare`);
+    const groupFeedNote =
+      groupEntry && groupEntry.status === 'sent'
+        ? ` + announced in "${groupEntry.groupTitle}" IG group`
+        : '';
     pushFeedItem(latestRoom, {
       type: 'system',
       icon: '⏰',
-      text: `${source === 'auto' ? 'Daily auto-reminder' : 'Host reminder'}: nudged ${parts.join(' and ')} via ${dmResult.status === 'dry_run' ? 'in-app ping & IG preview' : 'Instagram DM & in-app ping'}!`
+      text: `${source === 'auto' ? 'Daily auto-reminder' : 'Host reminder'}: nudged ${parts.join(' and ')} via ${dmResult.status === 'dry_run' ? 'in-app ping & IG preview' : 'Instagram DM & in-app ping'}${groupFeedNote}!`
     });
 
     saveRooms(false, latestRoom.code);
     broadcastRoomState(latestRoom);
 
     if (notifyHostId) {
-      const toastType = dmResult.status === 'failed' ? 'error' : dmsFailed > 0 ? 'info' : 'success';
+      const groupFailed = Boolean(groupEntry && groupEntry.status === 'failed');
+      const toastType = dmResult.status === 'failed' ? 'error' : dmsFailed > 0 || groupFailed ? 'info' : 'success';
       emitToPlayer(latestRoom.code, notifyHostId, 'toast', {
         type: toastType,
         message: summaryText
