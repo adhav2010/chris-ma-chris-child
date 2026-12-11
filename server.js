@@ -977,9 +977,14 @@ function notifyChrisMasInApp(roomObj) {
   }
 }
 
-async function onboardRoomParticipantsOnDraw(roomObj, notifyHostId, { sendWelcomeDMs = false } = {}) {
+async function onboardRoomParticipantsOnDraw(
+  roomObj,
+  notifyHostId,
+  { sendWelcomeDMs = false, onlyPlayerIds = null } = {}
+) {
+  const allowSet = Array.isArray(onlyPlayerIds) ? new Set(onlyPlayerIds) : null;
   const participants = (roomObj.players || [])
-    .filter((p) => !p.isBot && p.instagramHandle)
+    .filter((p) => !p.isBot && p.instagramHandle && (!allowSet || allowSet.has(p.id)))
     .map((p) => {
       const childId = sendWelcomeDMs && roomObj.assignments ? roomObj.assignments[p.id] : null;
       const child = childId ? findPlayer(roomObj, childId) : null;
@@ -2566,6 +2571,143 @@ io.on('connection', (socket) => {
     broadcastRoomState(r);
     io.to(r.code).emit('chits_drawn_event', { roundNumber: r.roundNumber, pickMode: 'manual' });
     onboardRoomParticipantsOnDraw(r, r.hostId, { sendWelcomeDMs: false });
+  });
+
+  // Host fetches current Chris Ma -> Chris Child pairings for editing
+  socket.on('get_host_assignments', () => {
+    const r = rooms.get(socket.roomCode);
+    if (!r) return;
+    if (r.hostId !== socket.playerId) {
+      return socket.emit('toast', { type: 'error', message: 'Only the room host can view or change pairings!' });
+    }
+    if (r.phase !== 'playing') {
+      return socket.emit('toast', { type: 'error', message: 'Start the game first before editing pairings.' });
+    }
+    socket.emit('host_assignments', {
+      assignments: { ...(r.assignments || {}) },
+      pickMode: r.pickMode || 'random'
+    });
+  });
+
+  // Host updates Chris Ma <-> Chris Child pairings during an active game
+  socket.on('update_assignments', ({ assignments, notifyViaDm = true } = {}) => {
+    const r = rooms.get(socket.roomCode);
+    if (!r) return;
+    if (r.hostId !== socket.playerId) {
+      return socket.emit('toast', { type: 'error', message: 'Only the room host can change pairings!' });
+    }
+    if (r.phase !== 'playing') {
+      return socket.emit('toast', { type: 'error', message: 'Pairings can only be changed while a game is in progress.' });
+    }
+    if (!assignments || typeof assignments !== 'object') {
+      return socket.emit('toast', { type: 'error', message: 'Invalid pairings payload.' });
+    }
+
+    const playerIds = new Set(r.players.map((p) => p.id));
+    const nextAssignments = {};
+    const usedChildren = new Set();
+
+    for (const p of r.players) {
+      const targetChildId = String(assignments[p.id] || '').trim();
+      if (!playerIds.has(targetChildId)) {
+        return socket.emit('toast', { type: 'error', message: `Please select a valid Chris Child for ${p.name}.` });
+      }
+      if (targetChildId === p.id) {
+        return socket.emit('toast', { type: 'error', message: `${p.name} cannot be assigned as their own Chris Child.` });
+      }
+      if (usedChildren.has(targetChildId)) {
+        const dupChild = findPlayer(r, targetChildId);
+        return socket.emit('toast', {
+          type: 'error',
+          message: `${dupChild ? dupChild.name : 'A participant'} is assigned more than once. Each player must have exactly one Chris Ma.`
+        });
+      }
+      usedChildren.add(targetChildId);
+      nextAssignments[p.id] = targetChildId;
+    }
+
+    const prevAssignments = r.assignments || {};
+    const prevMaByChild = {};
+    for (const [maId, childId] of Object.entries(prevAssignments)) {
+      if (childId) prevMaByChild[childId] = maId;
+    }
+    const nextMaByChild = {};
+    for (const [maId, childId] of Object.entries(nextAssignments)) {
+      nextMaByChild[childId] = maId;
+    }
+
+    const changedMaIds = r.players
+      .map((p) => p.id)
+      .filter((maId) => prevAssignments[maId] !== nextAssignments[maId]);
+    const changedChildIds = r.players
+      .map((p) => p.id)
+      .filter((childId) => prevMaByChild[childId] !== nextMaByChild[childId]);
+
+    if (changedMaIds.length === 0 && changedChildIds.length === 0) {
+      return socket.emit('toast', { type: 'info', message: 'No pairing changes were made.' });
+    }
+
+    const changedMaSet = new Set(changedMaIds);
+    const changedChildSet = new Set(changedChildIds);
+
+    r.assignments = nextAssignments;
+    r.players.forEach((p) => {
+      if (changedMaSet.has(p.id)) {
+        p.hasPeeked = false;
+      }
+    });
+
+    if (r.secretThreads) {
+      for (const childId of changedChildSet) {
+        delete r.secretThreads[childId];
+      }
+    }
+    if (r.guesses) {
+      for (const childId of changedChildSet) {
+        delete r.guesses[childId];
+      }
+    }
+    r.tasks = (r.tasks || []).filter(
+      (t) => !changedMaSet.has(t.maId) && !changedChildSet.has(t.childId)
+    );
+
+    pushFeedItem(r, {
+      type: 'system',
+      icon: '🔀',
+      text: `Host updated Chris Ma ↔ Chris Child pairings for ${changedMaIds.length} participant${changedMaIds.length === 1 ? '' : 's'}!`
+    });
+
+    saveRooms(true, r.code);
+    broadcastRoomState(r);
+
+    socket.emit('assignments_updated', { changedCount: changedMaIds.length });
+    socket.emit('toast', {
+      type: 'success',
+      message: `Updated pairings for ${changedMaIds.length} participant${changedMaIds.length === 1 ? '' : 's'}!`
+    });
+
+    const dareRule =
+      DARE_COOLDOWN_HOURS > 0
+        ? `Send 1 dare every ${DARE_COOLDOWN_HOURS}h`
+        : 'Send secret dares anytime';
+    for (const maId of changedMaIds) {
+      const ma = findPlayer(r, maId);
+      const child = findPlayer(r, nextAssignments[maId]);
+      if (!ma || !child || ma.isBot) continue;
+      const childHandlePart =
+        child.instagramHandle && !child.isBot ? ` (@${child.instagramHandle})` : '';
+      emitToPlayer(r.code, ma.id, 'secret_ping', {
+        title: `Updated Chris Child: ${child.name} 🎭`,
+        body: `The host updated pairings. You are now Chris Ma to ${child.name}${childHandlePart}. Rules: Keep it secret until Christmas, ${dareRule}, budget: ${r.budget || 'Fun & Thoughtful'}.`
+      });
+    }
+
+    if (notifyViaDm && changedMaIds.length > 0) {
+      onboardRoomParticipantsOnDraw(r, r.hostId, {
+        sendWelcomeDMs: true,
+        onlyPlayerIds: changedMaIds
+      });
+    }
   });
 
   // Player locks in their ONE-TIME Chris Child choice until Christmas

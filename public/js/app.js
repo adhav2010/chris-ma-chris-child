@@ -16,6 +16,8 @@
   let soundEnabled = localStorage.getItem(SOUND_KEY) !== 'off';
   let editingVerifyTaskId = null;
   let editingVerifyNotes = {};
+  let hostOriginalAssignments = null;
+  let hostDraftAssignments = null;
 
   const DARE_ROULETTE = [
     'Wear something red, green, or sparkly in your next hangout!',
@@ -545,6 +547,9 @@
       if (state.phase !== 'lobby' || !state.me.isHost) {
         closeAddParticipantModal();
       }
+      if (state.phase !== 'playing' || !state.me.isHost) {
+        closeEditPairingsModal();
+      }
       renderAll();
     });
 
@@ -582,6 +587,20 @@
       }
       showAuthScreen();
       showToast('You were removed from the lobby by the room host.', 'error', 'Removed from Room');
+    });
+
+    socket.on('host_assignments', ({ assignments } = {}) => {
+      if (!roomState || !roomState.me?.isHost || roomState.phase !== 'playing') return;
+      hostOriginalAssignments = { ...(assignments || {}) };
+      hostDraftAssignments = { ...(assignments || {}) };
+      renderEditPairingsModal();
+      const modal = document.getElementById('edit-pairings-modal');
+      if (modal) modal.classList.remove('hidden');
+    });
+
+    socket.on('assignments_updated', () => {
+      closeEditPairingsModal();
+      chitFlipped = false;
     });
 
     socket.on('chits_drawn_event', (payload) => {
@@ -805,6 +824,175 @@
       socket.emit('stop_game', { resetXp: false });
       playSound('click');
     }
+  };
+
+  window.openEditPairingsModal = function () {
+    if (!socket || !roomState || !roomState.me?.isHost || roomState.phase !== 'playing') return;
+    socket.emit('get_host_assignments');
+    playSound('click');
+  };
+
+  window.closeEditPairingsModal = function () {
+    const modal = document.getElementById('edit-pairings-modal');
+    if (modal) modal.classList.add('hidden');
+    hostOriginalAssignments = null;
+    hostDraftAssignments = null;
+  };
+
+  window.onDraftPairingChange = function (maId, newChildId) {
+    if (!hostDraftAssignments || !maId || !newChildId || maId === newChildId) return;
+    const oldChildId = hostDraftAssignments[maId] || '';
+    if (oldChildId === newChildId) return;
+
+    // Auto-swap with whoever currently has newChildId when it doesn't cause a self-pairing
+    const otherMaId = Object.keys(hostDraftAssignments).find(
+      (id) => id !== maId && hostDraftAssignments[id] === newChildId
+    );
+    hostDraftAssignments[maId] = newChildId;
+    if (otherMaId && oldChildId && otherMaId !== oldChildId) {
+      hostDraftAssignments[otherMaId] = oldChildId;
+    }
+    renderEditPairingsModal();
+    playSound('click');
+  };
+
+  function validateDraftPairings() {
+    const players = roomState?.players || [];
+    const draft = hostDraftAssignments || {};
+    const orig = hostOriginalAssignments || {};
+    const childCount = new Map();
+    const selfErrors = [];
+    const missingErrors = [];
+    let changedCount = 0;
+
+    for (const p of players) {
+      const cid = draft[p.id] || '';
+      if ((orig[p.id] || '') !== cid) changedCount += 1;
+      if (!cid) {
+        missingErrors.push(p.name);
+        continue;
+      }
+      if (cid === p.id) {
+        selfErrors.push(p.name);
+      }
+      childCount.set(cid, (childCount.get(cid) || 0) + 1);
+    }
+
+    const duplicates = [];
+    const unassignedChildren = [];
+    for (const p of players) {
+      const cnt = childCount.get(p.id) || 0;
+      if (cnt > 1) duplicates.push(p.name);
+      if (cnt === 0) unassignedChildren.push(p.name);
+    }
+
+    const valid =
+      players.length >= 3 &&
+      missingErrors.length === 0 &&
+      selfErrors.length === 0 &&
+      duplicates.length === 0 &&
+      unassignedChildren.length === 0;
+
+    return { valid, changedCount, childCount, duplicates, unassignedChildren, missingErrors, selfErrors };
+  }
+
+  function renderEditPairingsModal() {
+    if (!roomState || !hostDraftAssignments) return;
+    const listEl = document.getElementById('edit-pairings-list');
+    const statusEl = document.getElementById('edit-pairings-status');
+    const saveBtn = document.getElementById('btn-save-pairings');
+    if (!listEl || !statusEl || !saveBtn) return;
+
+    const players = roomState.players || [];
+    const draft = hostDraftAssignments;
+    const orig = hostOriginalAssignments || {};
+    const check = validateDraftPairings();
+
+    listEl.innerHTML = players
+      .map((ma) => {
+        const selectedChildId = draft[ma.id] || '';
+        const isChanged = (orig[ma.id] || '') !== selectedChildId;
+        const isDup = selectedChildId && (check.childCount.get(selectedChildId) || 0) > 1;
+        const isMissing = !selectedChildId;
+
+        const optionsHtml = [
+          `<option value="">-- Choose Chris Child --</option>`,
+          ...players
+            .filter((c) => c.id !== ma.id)
+            .map((c) => {
+              const ig = c.instagramHandle ? ` (@${c.instagramHandle})` : '';
+              return `<option value="${c.id}" ${selectedChildId === c.id ? 'selected' : ''}>${escapeHtml(c.avatar)} ${escapeHtml(c.name)}${escapeHtml(ig)}</option>`;
+            })
+        ].join('');
+
+        return `
+          <div class="p-3 rounded-2xl bg-slate-900/80 border ${
+            isDup || isMissing
+              ? 'border-rose-500/60'
+              : isChanged
+                ? 'border-amber-500/50'
+                : 'border-slate-800'
+          } flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <span class="text-xl shrink-0">${escapeHtml(ma.avatar)}</span>
+              <div class="min-w-0">
+                <div class="text-xs font-bold text-white truncate">
+                  ${escapeHtml(ma.name)}
+                  ${ma.id === roomState.me.id ? '<span class="text-[10px] text-indigo-300 font-mono">(You)</span>' : ''}
+                </div>
+                <div class="text-[10px] text-slate-400 font-mono">Chris Ma</div>
+              </div>
+              ${isChanged ? '<span class="px-2 py-0.5 rounded-full text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">Changed</span>' : ''}
+              ${isDup ? '<span class="px-2 py-0.5 rounded-full text-[9px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 shrink-0">Duplicate</span>' : ''}
+            </div>
+            <div class="flex items-center gap-2 sm:w-72 shrink-0">
+              <span class="text-pink-400 text-xs font-black hidden sm:inline">➔</span>
+              <select onchange="onDraftPairingChange('${ma.id}', this.value)"
+                class="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                ${optionsHtml}
+              </select>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    if (check.valid) {
+      statusEl.className = 'text-xs px-3.5 py-2.5 rounded-xl border border-emerald-500/40 bg-emerald-950/30 text-emerald-200 shrink-0';
+      statusEl.textContent =
+        check.changedCount > 0
+          ? `✅ Valid 1-to-1 pairings (${players.length}/${players.length}) · ${check.changedCount} Chris Ma assignment(s) changed.`
+          : `✅ Valid 1-to-1 pairings (${players.length}/${players.length}). Change any dropdown above to reassign.`;
+    } else {
+      const issues = [];
+      if (check.missingErrors.length > 0) issues.push(`Needs Chris Child: ${check.missingErrors.join(', ')}`);
+      if (check.duplicates.length > 0) issues.push(`Assigned multiple times: ${check.duplicates.join(', ')}`);
+      if (check.unassignedChildren.length > 0) issues.push(`Missing a Chris Ma: ${check.unassignedChildren.join(', ')}`);
+      statusEl.className = 'text-xs px-3.5 py-2.5 rounded-xl border border-rose-500/50 bg-rose-950/40 text-rose-200 shrink-0';
+      statusEl.textContent = `⚠️ ${issues.join(' · ')}`;
+    }
+
+    saveBtn.disabled = !check.valid || check.changedCount === 0;
+  }
+
+  window.saveHostPairings = function () {
+    if (!socket || !roomState || !roomState.me?.isHost || !hostDraftAssignments) return;
+    const check = validateDraftPairings();
+    if (!check.valid || check.changedCount === 0) return;
+
+    const notifyViaDm = Boolean(document.getElementById('edit-pairings-send-dm')?.checked);
+    if (
+      !confirm(
+        `Save updated pairings for ${check.changedCount} Chris Ma(s)?\n\nSecret chats and dares for changed pairs will be cleared so identities stay secret.`
+      )
+    ) {
+      return;
+    }
+    socket.emit('update_assignments', {
+      assignments: hostDraftAssignments,
+      notifyViaDm
+    });
+    playSound('win');
   };
 
   window.resetAllXp = function () {
@@ -1385,6 +1573,10 @@
     }
     document.getElementById('btn-manual-pick').classList.toggle('hidden', !(isHost && phase === 'lobby'));
     document.getElementById('btn-draw-chits').classList.toggle('hidden', !(isHost && phase === 'lobby'));
+    const editPairingsBtn = document.getElementById('btn-edit-pairings');
+    if (editPairingsBtn) {
+      editPairingsBtn.classList.toggle('hidden', !(isHost && phase === 'playing'));
+    }
     const stopGameBtn = document.getElementById('btn-stop-game');
     if (stopGameBtn) {
       stopGameBtn.classList.toggle('hidden', !(isHost && phase !== 'lobby'));
